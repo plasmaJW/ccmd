@@ -17,11 +17,18 @@ measured as a reference for kinetic theory.
 - Lineage: CCMD is a successor of the CUDA Fortran MD code used in
   J. Jo *et al.*, Phys. Plasmas **32**, 053902 (2025); it keeps that code's
   units (gamma mode), initialization and moment definitions, rewritten in CUDA C.
-- Authors: see `AUTHORS`. License: GNU General Public License v3.0 or later
+- Authors: see `AUTHORS` and "Contributors" below. License: GNU General Public License v3.0 or later
   (`LICENSE`, `NOTICE`).
 - Citation: see `CITATION.cff`. All versions: doi:10.5281/zenodo.24591545;
   version 78: doi:10.5281/zenodo.24591546.
 - Documentation: `docs/*.txt` (mostly in Korean).
+
+## Contributors
+
+- **Jawon Jo** -- design and development of CCMD and of its predecessor.
+- **Jeong-Young Ji** (supervisor) -- the basic MD structure and the ideas behind
+  the initial position optimization.
+- **Min Uk Lee** -- know-how on particle simulation from particle-in-cell codes.
 
 The rest of this file is the developer README of the md-sim series.
 

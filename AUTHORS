@@ -1,8 +1,9 @@
 CCMD authors
 
-Jawon Jo
-Jeong-Young Ji
-Min Uk Lee
+Jawon Jo         design and development of CCMD and of its predecessor
+Jeong-Young Ji   supervisor; the basic MD structure and the ideas behind the
+                 initial position optimization
+Min Uk Lee       know-how on particle simulation from particle-in-cell codes
 
 CCMD succeeds the CUDA Fortran MD code used in J. Jo et al., Phys. Plasmas 32,
 053902 (2025); its units, initialization and moment definitions are carried over.
