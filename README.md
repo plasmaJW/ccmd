@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/ccmd_logo_dark.svg">
+    <img src="docs/logo/ccmd_logo_light.svg" alt="CCMD" width="200">
+  </picture>
+</p>
+
 # CCMD — Coulomb-Collision Molecular Dynamics
 
 [![DOI](https://zenodo.org/badge/github/1474520643.svg)](https://doi.org/10.5281/zenodo.24591545)
