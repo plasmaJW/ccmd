@@ -1,0 +1,42 @@
+RUN-MANAGEMENT TOOLS (md-sim-46)
+================================================================================
+All from the md-sim (package) folder. Python 3.6 is enough;
+numpy is needed only by tools/seeds. Test: tests/test_run_tools.sh (in make test).
+
+tools/runs/extend_runs.py     continue FINISHED runs to a later end time
+--------------------------------------------------------------------------------
+  python3 tools/runs/extend_runs.py --inplace --t-end 7000 --out input/ext/cases.txt <case inputs>
+  python3 tools/runs/extend_runs.py --src ../old-package --t-end 3000 [--moments "M02 M11 M20"] \
+          --out input/ext/cases.txt <case inputs relative to --src>
+- Needs the last state <run>/dump/state_step<N>.in. md-sim-39 and later always dump it at the end.
+- Writes <data>/restart.in (continue_run=on, energy_ref) and status "incomplete N new_last" (old status kept
+  as status_done_<N>). Then run md_sim <data>/restart.in (or let a batch script do it).
+- The continuation is the trajectory a longer run would have made: CSVs byte-identical (test part 1).
+- energy_ref at full precision from run_info.txt "energy_ref_used" (md-sim-46) or a checkpoint restart.in;
+  for older runs from the first CSV row (10 digits: energy_health may then differ in its last digit).
+- FMM with fmm_level_select=tune: the level the run used ("fmm_level_used" in run_info.txt, md-sim-46, or a
+  checkpoint restart.in) is written into restart.in, so the extension uses the same tree. Older runs
+  without either: the extension tunes again (prints a note); statistics are the same, the trajectory is not.
+- --moments changes the moment list for the extension; new moment files start at step N.
+
+tools/runs/make_long_inputs.py   rerun from t = 0 to a later end time
+--------------------------------------------------------------------------------
+- Only for runs made before md-sim-39 with dump_interval=0 (no final state). Same start, deterministic
+  code: the old part is reproduced (free check), then the run goes on. Sets dump_interval so the new run
+  can be extended later with extend_runs.py.
+
+tools/runs/rebalance_list.py     equal remaining work per GPU in a pack list
+--------------------------------------------------------------------------------
+  python3 tools/runs/rebalance_list.py <case list> [--ms 14.2] [--gpus 4] [--write]
+- A batch job with G workers (one per GPU) where worker w takes list entries w, w+G, w+2G, ....
+  The script drops done/failed cases, takes the
+  remaining steps (restart.in num_steps if incomplete), and writes a list in which the longest cases go
+  one per worker per row, longest to the least loaded worker. The old list is kept as
+  <list>.before_rebalance. A running job keeps its copy; the next chain reads the new list.
+- md-sim-46 change: the earlier version balanced greedily, so the workers could get different NUMBERS of
+  cases; the interleaved list then put cases on other workers than planned. Now every worker gets the
+  same count (the last row may be short and goes to workers 0..k-1), checked by an assert.
+
+tools/seeds/resample_velocities.py   new whitened Maxwellian velocities, positions kept
+tools/seeds/make_eq_state.py         independent equilibrium start from a dump: random relabeling of
+                                     equal-mass/charge species + fresh velocities

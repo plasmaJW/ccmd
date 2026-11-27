@@ -1,0 +1,71 @@
+#ifndef GPU_CTX_H
+#define GPU_CTX_H
+
+#include "particle.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Persistent device state for one GPU.
+ *
+ * Device arrays use SoA layout (separate x/y/z arrays) rather than the
+ * host's array-of-Vec3. Consecutive threads then read consecutive
+ * addresses from each array, which is what lets the hardware coalesce
+ * loads; an array of 3-double structs would have each thread stride by
+ * 24 bytes and waste most of every memory transaction.
+ *
+ * ALL allocation happens in gpu_ctx_init and all freeing in
+ * gpu_ctx_free. Nothing in the timestep loop allocates -- repeated
+ * cudaMalloc/cudaFree inside the loop was a measured bottleneck in the
+ * previous codebase, and it is easy to reintroduce by accident, so the
+ * rule is enforced structurally: the loop only ever sees an already
+ * populated GpuCtx.
+ */
+typedef struct {
+    int n;
+
+    double *d_pos_x, *d_pos_y, *d_pos_z;
+    double *d_vel_x, *d_vel_y, *d_vel_z;
+    double *d_frc_x, *d_frc_y, *d_frc_z;
+    double *d_mass, *d_charge;
+    double *d_pe;      /* per-particle potential energy (half of its pair sum),
+                        * filled by gpu_compute_potential */
+    unsigned long long *d_fix;   /* [3n] 64-bit fixed-point positions (x,y,z
+                                  * interleaved), rebuilt before each mixed-
+                                  * precision force call; see force_mixed.h */
+
+    /* host-side staging buffers, also allocated once, used to convert
+     * between the host's AoS Vec3 arrays and the device's SoA layout */
+    double *h_buf_x, *h_buf_y, *h_buf_z;
+
+    int block_size;
+} GpuCtx;
+
+/* Allocates every device and staging buffer for n particles and uploads
+ * the time-independent per-particle data (mass, charge). Returns 0 on
+ * success, nonzero on failure (the CUDA error is printed). */
+int  gpu_ctx_init(GpuCtx *ctx, const ParticleSystem *ps, int block_size);
+/* md-sim-64: pick this MPI rank's device when several ranks share a node (before gpu_ctx_init) */
+int  gpu_ctx_pick_device(int local_rank, int local_size, int gpu_count);
+int  gpu_ctx_sync(GpuCtx *ctx);   /* md-sim-65: cudaDeviceSynchronize (step timer) */
+/* md-sim-56: 1 = gpu_ctx_init does not print the "GPU: ..." line (benchmarks that init many times) */
+void gpu_ctx_set_quiet(int quiet);
+
+/* Frees everything gpu_ctx_init allocated. Safe on a zeroed ctx. */
+void gpu_ctx_free(GpuCtx *ctx);
+
+/* Host <-> device transfers for the state that changes each step.
+ * These are for setup, validation and output -- not for every timestep;
+ * a production loop keeps positions and velocities resident on the
+ * device and only copies out when it actually writes diagnostics. */
+int gpu_upload_state(GpuCtx *ctx, const ParticleSystem *ps);
+int gpu_download_state(GpuCtx *ctx, ParticleSystem *ps);
+int gpu_download_forces(GpuCtx *ctx, Vec3 *force);
+int gpu_set_charges(GpuCtx *ctx, const double *charge);   /* md-sim-40, species_energy */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GPU_CTX_H */

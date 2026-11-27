@@ -1,0 +1,182 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{fontspec}
+\setmainfont{Noto Serif CJK KR}
+\setsansfont{Noto Sans CJK KR}
+\setmonofont{DejaVu Sans Mono}[Scale=0.85]
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx,booktabs,tabularx}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt}
+\captionsetup{font=small}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\title{md-sim FMM milestone M1 노트 (v1)\\\large 구면조화 전개 연산자 5 종과 단위 시험 V0}
+\author{}
+\date{2026-10-27 (코드: md-sim-32, \texttt{src/fmm\_core.h}, \texttt{tests/test\_fmm\_expansions.c})}
+\begin{document}\sloppy
+\maketitle
+
+\section*{요약}
+\begin{itemize}
+\item \textbf{한 일.} FMM 개발 계획 v2 의 M1 단계다. Laplace 핵 $1/r$ 의 전개 연산자 P2M, M2M, M2L, L2L, L2P(와 시험용 M2P)를 복소 solid harmonics 로 구현했다. 모든 함수는 host/device 공용 inline 이고 메모리를 할당하지 않는다. 그래서 M3 의 GPU 커널이 같은 파일을 그대로 쓴다(nvcc \texttt{sm\_89} 컴파일 확인).
+\item \textbf{검증(V0).} 9 개 시험이 모두 통과했다(\S\ref{s:v0}). 기저 함수는 정의와 $10^{-14}$ 까지 같다. M2M 과 L2L 은 기계 정밀도로 정확하다. P2M$\to$M2P 와 P2M$\to$M2L$\to$L2P 의 오차는 $p=0$--22 의 모든 차수에서 이론 한계 아래에 있고, $p$ 를 올리면 $10^{-13}$ 이하로 내려간다.
+\item \textbf{균일 octree 배치에서의 실측 수렴(그림~\ref{f:chain}).} 가장 가까운 M2L 셀 하나가 만드는 힘의 상대 RMS 오차는 차수당 0.44 배(ws=1), 0.23 배(ws=2)로 준다. 최악 한계 0.87, 0.58 보다 훨씬 빠르다. 이 셀 하나의 오차가 $10^{-6}$ 에 닿는 차수는 ws=1 에서 $p\approx14$--16, ws=2 에서 $p\approx9$--10 이다.
+\item \textbf{아직 말할 수 없는 것.} 위 수치는 셀 하나의 기여에 대한 상대 오차다. 실제 FMM 힘 오차의 기준은 전체 힘이고 여러 셀의 오차가 더해진다. 그래서 목표 정확도(상대 RMS $10^{-6}$)를 만드는 $p$ 와 ws 는 M2(V1: 자유 경계 FMM 과 직접합 비교)에서 정한다.
+\end{itemize}
+
+\section{기저: solid harmonics}
+FMM 은 먼 전하 무리의 퍼텐셜을 무리 중심 둘레의 급수(multipole)로, 대상 영역 안의 퍼텐셜을 대상 중심 둘레의 급수(local)로 나타낸다. 기저로는 Laplace 방정식의 해인 solid harmonics 를 쓴다. 구면좌표 $(r,\vartheta,\phi)$ 에서
+\begin{equation}
+R_n^m(\mathbf x)=\frac{r^n P_n^m(\cos\vartheta)\,e^{im\phi}}{(n+m)!},\qquad
+I_n^m(\mathbf x)=\frac{(n-m)!\,P_n^m(\cos\vartheta)\,e^{im\phi}}{r^{n+1}},\qquad n\ge0,\ |m|\le n .
+\label{e:def}\end{equation}
+$R$ 은 원점에서 정칙인 regular harmonic, $I$ 는 원점에서 발산하고 무한대에서 0 이 되는 irregular harmonic 이다. $P_n^m$ 은 Condon--Shortley 위상 $(-1)^m$ 을 포함한 associated Legendre 함수이고, 음의 $m$ 은 $P_n^{-m}=(-1)^m\frac{(n-m)!}{(n+m)!}P_n^m$ 으로 정의한다. 그러면
+\begin{equation}
+R_n^{-m}=(-1)^m\,\overline{R_n^m},\qquad I_n^{-m}=(-1)^m\,\overline{I_n^m}
+\label{e:sym}\end{equation}
+이다(윗줄은 복소켤레). 정규화 $1/(n+m)!$, $(n-m)!$ 을 이렇게 고르는 이유는 \S\ref{s:ops} 의 이동 정리가 위상 인자 없는 단순한 합성곱이 되기 때문이다.
+
+\textbf{덧셈정리.} Legendre 덧셈정리 $P_n(\cos\gamma)=\sum_m\frac{(n-|m|)!}{(n+|m|)!}P_n^{|m|}(\cos\vartheta)P_n^{|m|}(\cos\vartheta')e^{im(\phi-\phi')}$ 와 $1/|\mathbf x-\mathbf y|=\sum_n |\mathbf y|^n P_n(\cos\gamma)/|\mathbf x|^{n+1}$ ($|\mathbf y|<|\mathbf x|$) 을 합치면 (\ref{e:def}) 의 정규화로
+\begin{equation}
+\frac{1}{|\mathbf x-\mathbf y|}=\sum_{n=0}^{\infty}\sum_{m=-n}^{n}\overline{R_n^m(\mathbf y)}\,I_n^m(\mathbf x),\qquad |\mathbf y|<|\mathbf x|
+\label{e:add}\end{equation}
+이 된다. 음의 $m$ 항에서 $P_n^{-m}$ 의 인자 두 개가 $(n-m)!/(n+m)!$ 하나로 합쳐지므로 $|m|$ 과 부호 있는 $m$ 이 같은 결과를 준다.
+
+\textbf{직교좌표 재귀식.} 삼각함수와 제곱근 없이 계산하기 위해 $P_n^m$ 의 재귀식 $(n-m)P_n^m=(2n-1)\mu P_{n-1}^m-(n+m-1)P_{n-2}^m$ ($\mu=\cos\vartheta$) 과 $P_m^m=(-1)^m(2m-1)!!\sin^m\vartheta$ 에 각각 $r^n e^{im\phi}/(n+m)!$, $(n-m-1)!e^{im\phi}/r^{n+1}$ 를 곱한다. $r\mu=z$, $r\sin\vartheta\,e^{i\phi}=x+iy$ 를 쓰면
+\begin{align}
+R_0^0&=1,& R_m^m&=-\frac{x+iy}{2m}R_{m-1}^{m-1},& R_n^m&=\frac{(2n-1)zR_{n-1}^m-r^2R_{n-2}^m}{n^2-m^2},\label{e:recR}\\
+I_0^0&=\frac1r,& I_m^m&=-\frac{(2m-1)(x+iy)}{r^2}I_{m-1}^{m-1},& I_n^m&=\frac{(2n-1)zI_{n-1}^m-[(n-1)^2-m^2]I_{n-2}^m}{r^2}\label{e:recI}
+\end{align}
+이다($n>m\ge0$; $R_{n-2}^m$, $I_{n-2}^m$ 은 $n-2<m$ 이면 0). 음의 $m$ 은 (\ref{e:sym}) 로 채운다. $R_m^m$ 의 첫 식은 $(2m-1)!!/(2m)!=1/(2^m m!)$ 에서 나온다.
+
+\section{전개와 연산자}\label{s:ops}
+\textbf{이동 정리.} 세 가지 항등식이 모든 연산자의 근거다.
+\begin{align}
+R_n^m(\mathbf a+\mathbf b)&=\sum_{k=0}^{n}\sum_{l=-k}^{k}R_k^l(\mathbf a)\,R_{n-k}^{m-l}(\mathbf b)\qquad(\text{유한합, 모든 }\mathbf a,\mathbf b),\label{e:Rshift}\\
+I_n^m(\mathbf x-\mathbf y)&=\sum_{k=0}^{\infty}\sum_{l=-k}^{k}\overline{R_k^l(\mathbf y)}\,I_{n+k}^{m+l}(\mathbf x)\qquad(|\mathbf y|<|\mathbf x|),\label{e:Ishift}
+\end{align}
+그리고 $R_k^l(-\mathbf y)=(-1)^kR_k^l(\mathbf y)$ 이다. 여기서 $|l|>k$ 인 항은 0 으로 둔다. (\ref{e:Ishift}) 의 $n=0$ 경우가 (\ref{e:add}) 이다. 일반 $n$ 은 $I_n^m$ 이 $1/r$ 의 $n$ 계 도함수에 비례하고 미분이 평행이동과 교환하는 데서 나온다. 두 식 모두 시험 프로그램에서 수치로 확인했다(Python 사전 확인: (\ref{e:Rshift}) $3\times10^{-17}$, (\ref{e:Ishift}) 는 절단 오차 수준).
+
+\textbf{전개.} 퍼텐셜은 $\varphi(\mathbf x)=\sum_j q_j/|\mathbf x-\mathbf x_j|$ (순수 Coulomb) 이다.
+\begin{itemize}
+\item multipole (중심 $\mathbf c$, 무리 바깥에서 유효): $M_n^m=\sum_j q_j\overline{R_n^m(\mathbf x_j-\mathbf c)}$, \ $\varphi(\mathbf x)=\sum_{n,m}M_n^m I_n^m(\mathbf x-\mathbf c)$. (\ref{e:add}) 에 $\mathbf x\to\mathbf x-\mathbf c$, $\mathbf y\to\mathbf x_j-\mathbf c$ 를 넣은 것이다.
+\item local (중심 $\mathbf c$, 원천이 없는 공 안에서 유효): $\varphi(\mathbf x)=\sum_{n,m}L_n^m R_n^m(\mathbf x-\mathbf c)$.
+\end{itemize}
+
+\textbf{연산자.} 차수 $n\le p$ 까지 남긴다.
+\begin{align}
+\text{P2M:}\quad & M_n^m \mathrel{+}= q\,\overline{R_n^m(\mathbf x_j-\mathbf c)}\\
+\text{M2M:}\quad & M_n^{\prime m}=\sum_{k,l}M_k^l\,\overline{R_{n-k}^{m-l}(\mathbf c-\mathbf c')}\\
+\text{M2L:}\quad & L_k^l=(-1)^{k+l}\sum_{n,m}M_n^m\,I_{n+k}^{m-l}(\mathbf c_L-\mathbf c_M)\label{e:m2l}\\
+\text{L2L:}\quad & L_k^{\prime l}=\sum_{n\ge k,\,m}L_n^m\,R_{n-k}^{m-l}(\mathbf c'-\mathbf c)\\
+\text{L2P:}\quad & \varphi=\sum_{n,m}L_n^mR_n^m(\mathbf y),\quad \mathbf y=\mathbf x-\mathbf c
+\end{align}
+M2M 은 $\mathbf x_j-\mathbf c'=(\mathbf x_j-\mathbf c)+(\mathbf c-\mathbf c')$ 에 (\ref{e:Rshift}) 의 켤레를 쓴 것이고, L2L 은 $\mathbf x-\mathbf c=(\mathbf c'-\mathbf c)+(\mathbf x-\mathbf c')$ 에 (\ref{e:Rshift}) 를 쓴 것이다.
+
+M2L 유도: $\mathbf x-\mathbf c_M=\mathbf X+\mathbf y$, $\mathbf X=\mathbf c_L-\mathbf c_M$, $\mathbf y=\mathbf x-\mathbf c_L$ 로 두고 (\ref{e:Ishift}) 를 $-\mathbf y$ 에 쓴다: $I_n^m(\mathbf X+\mathbf y)=\sum_{k,l}(-1)^k\overline{R_k^l(\mathbf y)}I_{n+k}^{m+l}(\mathbf X)$. (\ref{e:sym}) 로 $\overline{R_k^l}=(-1)^lR_k^{-l}$ 을 쓰고 $l\to-l$ 로 바꾸면
+\[\varphi=\sum_{k,l}R_k^l(\mathbf y)\,(-1)^{k+l}\sum_{n,m}M_n^mI_{n+k}^{m-l}(\mathbf X)\]
+이므로 (\ref{e:m2l}) 이다. M2L 은 $I$ 를 차수 $2p$ 까지 필요로 한다.
+
+M2M 과 L2L 은 (\ref{e:Rshift}) 가 유한합이므로 \textbf{정확}하다. 즉 $p$ 차까지의 정보가 그대로 옮겨진다. 절단 오차는 P2M(M2P 로 평가할 때)과 M2L 에서만 생긴다.
+
+\textbf{기울기(힘).} 힘은 $\mathbf F_i=-\gamma q_i\nabla\varphi(\mathbf x_i)$ 이다. 도함수는 차수를 하나 내리거나 올린 기저로 닫힌다.
+\begin{align}
+\partial_zR_n^m&=R_{n-1}^m, & \partial_xR_n^m&=\tfrac12\big(R_{n-1}^{m+1}-R_{n-1}^{m-1}\big), & \partial_yR_n^m&=-\tfrac i2\big(R_{n-1}^{m+1}+R_{n-1}^{m-1}\big),\\
+\partial_zI_n^m&=-I_{n+1}^m, & \partial_xI_n^m&=\tfrac12\big(I_{n+1}^{m+1}-I_{n+1}^{m-1}\big), & \partial_yI_n^m&=-\tfrac i2\big(I_{n+1}^{m+1}+I_{n+1}^{m-1}\big).
+\end{align}
+$R$ 쪽은 $(\partial_x\mp i\partial_y)R_n^m=\mp R_{n-1}^{m\mp1}$ 에서, $I$ 쪽은 (\ref{e:Ishift}) 의 $k=1$ 항($\mathbf y$ 의 1 차)에서 나온다. L2P 와 M2P 가 이 식으로 퍼텐셜과 기울기를 함께 낸다.
+
+\textbf{동차성.} $I_n^m(s\mathbf x)=s^{-(n+1)}I_n^m(\mathbf x)$. 균일 트리에서 레벨이 하나 올라가면 셀 크기가 2 배이므로, 오프셋별 M2L 연산자 한 벌을 계산해 두고 레벨마다 배율만 곱하면 된다(계획서 v2 \S2.2).
+
+\section{구현}
+\begin{center}\small
+\begin{tabularx}{\textwidth}{lL}\toprule
+함수 (\texttt{src/fmm\_core.h}) & 내용 \\\midrule
+\texttt{fmm\_regular}, \texttt{fmm\_irregular} & (\ref{e:recR}), (\ref{e:recI}) 로 $R_n^m$, $I_n^m$ ($n\le p$) 계산 \\
+\texttt{fmm\_p2m}, \texttt{fmm\_m2m}, \texttt{fmm\_m2l}, \texttt{fmm\_l2l} & 위 연산자. 출력 배열에 \textbf{더한다}(여러 원천을 누적) \\
+\texttt{fmm\_l2p}, \texttt{fmm\_m2p} & 퍼텐셜과 $\nabla\varphi$ (기울기 포인터가 NULL 이면 퍼텐셜만) \\\bottomrule
+\end{tabularx}
+\end{center}
+\begin{itemize}
+\item 계수 저장: $(p+1)^2$ 개 전부, 색인 $n^2+n+m$. 실수장은 (\ref{e:sym}) 때문에 $m\ge0$ 절반만 있으면 되지만, 참조판은 대칭식을 쓰지 않았다. 나중의 빠른 판(M3 의 절반 저장, M5 의 회전/FFT M2L)을 이 판과 원소별로 비교하기 위해서다.
+\item scratch 배열은 호출자가 준다: P2M/M2M/L2L/L2P 는 $(p+1)^2$, M2P 는 $(p+2)^2$, M2L 은 $(2p+1)^2$ 개.
+\item 복소수는 \texttt{struct \{double re, im;\}} 로 두었다. C99 \texttt{complex.h} 와 CUDA 의 차이를 피하기 위해서다. C99 \texttt{-pedantic}, C++ \texttt{-pedantic}, nvcc 에서 경고 없이 컴파일된다.
+\item soft core 는 들어 있지 않다. leaf 크기($\ge3r_0$)가 $r_{\min}=0.01$ 보다 300 배 이상 크므로 soft core 는 항상 P2P(근거리 직접합)에서만 일어난다(계획서 v2 \S2.3).
+\end{itemize}
+
+\section{단위 시험 V0}\label{s:v0}
+\texttt{make test} 에 포함되어 있고, \texttt{make fmm-test} 는 표와 연산자 비용을 함께 출력한다. 전하 무리는 반지름 $a$ 인 공 안의 균일 무작위 위치, 전하는 같은 부호(플라스마)와 섞인 부호 두 경우다. $Q=\sum|q_j|$.
+\begin{center}\small
+\begin{tabularx}{\textwidth}{lLll}\toprule
+시험 & 내용 & 결과 & 기준 \\\midrule
+1 & (\ref{e:recR}), (\ref{e:recI}) 대 삼각함수 정의 (\ref{e:def}), $p=16$, 차수별 최대 상대 & $R$ $1.3\times10^{-14}$, $I$ $1.6\times10^{-14}$ & $10^{-12}$ \\
+2 & 덧셈정리 (\ref{e:add}), $p=36$, $|\mathbf y|/|\mathbf x|\le1/3$ & $3.4\times10^{-15}$ & $10^{-14}$ \\
+3 & L2P / M2P 기울기 대 중앙차분($h=10^{-5}$) & $7.6\times10^{-10}$ / $8.9\times10^{-10}$ & $10^{-7}$ \\
+4 & P2M$\to$M2P 대 직접합, $a/R=1/3$, $p=0$--20: 오차/한계 $\frac{Q}{R-a}(a/R)^{p+1}$ 의 최대 & 0.084 & $\le1$ \\
+  & 같은 시험, $p=20$ 에서 최대 오차$/Q$ & $3.4\times10^{-13}$ & $10^{-11}$ \\
+5 & M2M 정확성: P2M@$\mathbf c$ 후 M2M 대 P2M@$\mathbf c'$ ($p=14$) & $2.4\times10^{-15}$ & $10^{-12}$ \\
+6 & P2M$\to$M2L$\to$L2P, $(a+b)/R=0.44$, $p=0$--22: 오차/한계 $\frac{Q}{R-a-b}\big(\frac{a+b}{R}\big)^{p+1}$ 의 최대 & 0.23 & $\le1$ \\
+  & 같은 시험, $p=22$ 에서 힘 상대 RMS & $9.4\times10^{-14}$ & $10^{-10}$ \\
+7 & L2L 정확성: 같은 다항식을 두 중심에서 평가 ($p=12$) & $3.6\times10^{-15}$ & $10^{-12}$ \\
+8 & 동차성 $I(2\mathbf x)=2^{-(n+1)}I(\mathbf x)$ ($p=20$) & 0 & $10^{-13}$ \\
+9 & 셀 배치 전체 연쇄 (\S\ref{s:chain}): 오차 $\le(\sqrt3/|\mathbf d|)^{p+1}$, 감소 & 통과 (그림~\ref{f:chain}) & \\\bottomrule
+\end{tabularx}
+\end{center}
+시험 4 와 6 의 한계는 원천 공(반지름 $a$)과 대상 공(반지름 $b$, 시험 4 에서는 $b=0$)이 중심거리 $R$ 만큼 떨어졌을 때 버린 항들의 합의 상한이다. 측정 오차는 이 상한의 8\%, 23\% 이하였다. 시험 8 이 정확히 0 인 것은 배율 2 가 2 의 거듭제곱이라 부동소수점 곱이 정확하기 때문이다.
+
+\section{균일 octree 배치에서의 수렴}\label{s:chain}
+FMM 에서 실제로 일어나는 연쇄를 그대로 시험했다. 한 변이 1 인 셀을 자식 8 개(한 변 1/2)로 나누고, 자식마다 같은 부호 전하 8 개(셀당 64 개)를 균일하게 놓는다. 원천 셀은 정수 오프셋 $\mathbf d$ 에, 대상 셀은 원점에 둔다. 연쇄는 자식에서 P2M $\to$ 셀 중심으로 M2M $\to$ 대상 셀로 M2L $\to$ 자식 중심으로 L2L $\to$ 입자에서 L2P 이다. 원천 셀 하나가 대상 입자들에 만드는 힘을 직접합과 비교해 상대 RMS 오차를 쟀다(배치 4 개 평균).
+
+well-separated 기준 ws 는 M2L 로 처리하는 가장 가까운 셀 사이에 비워 두는 셀 수다. ws=1 이면 가장 가까운 M2L 오프셋이 $\mathbf d=(2,0,0)$, ws=2 이면 $(3,0,0)$ 이다. 셀의 외접구 반지름은 $\sqrt3/2$ 이므로, 두 외접구를 쓴 최악 수렴비는 $\rho=(\sqrt3/2+\sqrt3/2)/|\mathbf d|=\sqrt3/|\mathbf d|$ 이다(ws=1: 0.87, ws=2: 0.58).
+
+\begin{figure}[h]\centering
+\includegraphics[width=0.78\textwidth]{chain_error.pdf}
+\caption{원천 셀 하나($\mathbf d$)가 만드는 힘의 상대 RMS 오차 대 전개 차수 $p$. 점선은 최악 수렴비 $\rho^{p+1}$ ($\rho=\sqrt3/|\mathbf d|$). 빨간 쌍두화살표는 ws=1 최근접 오프셋에서 $p=4$--16 의 평균 감소율(차수당 0.44 배). $\mathbf d=(3,3,3)$ 은 $p\ge18$ 에서 반올림 바닥 $\sim2\times10^{-15}$ 에 닿는다.}
+\label{f:chain}
+\end{figure}
+
+\begin{center}\small
+\begin{tabular}{lrrrrrr}\toprule
+오프셋 $\mathbf d$ \textbackslash\ $p$ & 4 & 8 & 12 & 16 & 20 & $\rho=\sqrt3/|\mathbf d|$ \\\midrule
+$(2,0,0)$ ws=1 최근접 & $1.3\times10^{-2}$ & $1.8\times10^{-4}$ & $5.3\times10^{-6}$ & $5.9\times10^{-7}$ & $2.1\times10^{-8}$ & 0.866 \\
+$(2,1,1)$ & $6.3\times10^{-3}$ & $6.9\times10^{-5}$ & $1.2\times10^{-6}$ & $2.1\times10^{-8}$ & $1.2\times10^{-9}$ & 0.707 \\
+$(2,2,2)$ & $1.5\times10^{-3}$ & $4.8\times10^{-6}$ & $8.0\times10^{-9}$ & $7.3\times10^{-11}$ & $6.1\times10^{-13}$ & 0.500 \\
+$(3,0,0)$ ws=2 최근접 & $2.8\times10^{-3}$ & $6.0\times10^{-6}$ & $3.6\times10^{-8}$ & $7.0\times10^{-11}$ & $1.5\times10^{-12}$ & 0.577 \\
+$(3,3,3)$ & $3.9\times10^{-4}$ & $1.7\times10^{-7}$ & $7.5\times10^{-11}$ & $4.2\times10^{-14}$ & $1.5\times10^{-15}$ & 0.333 \\\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{읽는 법.}
+\begin{itemize}
+\item 실측 감소율(ws=1: 0.44, ws=2: 0.23)은 최악 수렴비 $\rho$ (0.87, 0.58) 보다 훨씬 작다. 최악 한계는 원천과 대상이 둘 다 외접구 표면에 있고 서로 마주 볼 때의 값이다. 균일하게 퍼진 입자에 대한 RMS 는 그보다 훨씬 작다. 오차가 $p=2,4,\dots,20$ 에서 $\rho^{p+1}$ 아래에 있는 것은 시험 9 가 확인한다(그림에서는 모든 $p$ 에서 아래).
+\item 곡선이 매끈하지 않고 계단 모양이다(예: $(2,0,0)$ 의 $p=14\to15$ 는 거의 줄지 않고 $p=15\to16$ 에서 크게 준다). 이것은 배치 4 개뿐인 통계 잡음과, 정육면체 배치의 대칭 때문에 일부 차수의 기여가 작은 효과가 섞인 것으로 보인다. 원인은 확인하지 않았다(가설). M2 에서 배치를 늘리면 구분된다.
+\item 계획서 v2 는 ws=1 의 최악 수렴비를 $\approx0.76$ 으로 적었다. 위 정의(외접구 두 개)로는 0.87 이다. 어느 쪽이든 실측 감소율이 훨씬 빠르므로 계획의 결론(“실제 RMS 오차는 최악 경계보다 훨씬 작으므로 M1--M2 에서 오차 대 $p$ 를 재서 정한다”)은 그대로다. v3 에서 이 수치를 고친다.
+\end{itemize}
+
+\textbf{$p$ 와 ws 에 대한 잠정 판단.} 셀 하나의 기여가 $10^{-6}$ 에 닿는 차수는 ws=1 에서 $p\approx14$--16, ws=2 에서 $p\approx9$--10 이다. 그런데 실제 목표는 \textbf{전체 힘} 대비 상대 RMS $10^{-6}$ 이다. 전체 힘은 근거리(P2P)가 대부분이고 M2L 기여는 그 일부이므로 필요한 $p$ 는 더 낮아질 수 있다. 반대로 상호작용 목록의 189 개(ws=1) 셀 오차가 더해지므로 높아질 수도 있다. 이 두 효과의 크기는 M2 의 V1 에서 직접 잰다.
+
+\section{연산자 비용}
+단순 $O(p^4)$ 판의 1 회 비용(이 컨테이너의 CPU 1 core, gcc \texttt{-O2}, $\mu$s):
+\begin{center}\small
+\begin{tabular}{rrrrrr}\toprule
+$p$ & P2M & M2M & M2L & L2L & L2P \\\midrule
+4 & 0.12 & 1.0 & 2.0 & 1.0 & 0.29 \\
+8 & 0.38 & 7.7 & 15.8 & 7.3 & 0.92 \\
+12 & 0.68 & 26.6 & 47.4 & 19.7 & 1.70 \\
+16 & 1.16 & 90.2 & 127.5 & 77.9 & 1.96 \\\bottomrule
+\end{tabular}
+\end{center}
+M2L 은 셀당 189 번(ws=1) 또는 $\sim$875 번(ws=2) 불리므로 전체 비용을 지배한다. ws=2 는 $p$ 가 작아 M2L 1 회가 싸지만 횟수와 P2P 이웃(125 셀)이 늘어난다. 이 비교는 GPU 에서의 실제 시간이 정한다(M3). 실수장 대칭으로 $m\ge0$ 출력만 계산하면 M2L 비용은 약 절반이 된다(M3). 회전 기반 $O(p^3)$ M2L 은 $p=12$ 에서 수 배 더 줄 것으로 예상한다(M5, 측정 전).
+
+\section{다음 단계: M2 (CPU reference FMM)}
+\begin{enumerate}
+\item \texttt{src/fmm\_cpu.c}: 균일 octree, Morton 정렬, leaf 별 P2M, 레벨별 M2M/M2L/L2L, L2P. P2P 는 \texttt{force\_core.h} 의 soft-core 쌍 함수를 그대로 쓴다.
+\item V1 (자유 경계): $N=10^3$--$10^5$ 의 무작위 배치와 평형 덤프에서 직접합과 비교한다. 전체 힘 대비 상대 RMS 오차 대 $p$ 곡선을 ws=1, 2 로 그리고 목표 $10^{-6}$ 을 만드는 $(p,\text{ws})$ 를 정한다. 외부 교차 확인은 FMM3D.
+\item \texttt{src/fmm\_lattice.c}: $T_{\rm lat}=T^{\rm Ewald}_{\rm all}-T^{\rm direct}_{\rm near}$ (기존 \texttt{ewald.c} 의 실공간/역공간 합을 $I_n^m$ 격자합으로 확장). V2: Madelung 상수, $N=40960$ 덤프에서 Ewald 와 힘·에너지 비교, $\alpha$ 무관성.
+\end{enumerate}
+
+\end{document}

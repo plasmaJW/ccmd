@@ -1,0 +1,26 @@
+md-sim 의 단위와 보고 온도 (run_mode=gamma)                                   md-sim-43, 2026-11-09
+================================================================================
+시험: tests/test_units.sh.
+
+1. 코드 단위 (계산이 실제로 쓰는 것)
+   길이 r0 = n^{-1/3} = 1 (상자 L = N^{1/3}), 기준 질량 m0 = 1, 시간 t0 = r0 / v_T0.
+   기준 열속도 v_T0 = sqrt(2 k T0 / m0) = 1. 그래서 코드 에너지 단위 E_c = m0 v_T0^2 = 2 k T0.
+     - 쌍 힘과 퍼텐셜: F = gamma q_i q_j / r^2, U = gamma q_i q_j / r, gamma = coupling_gamma / 2 (mode.c).
+       즉 코드 단위의 e^2 = coupling_gamma / 2.
+     - 초기 속도: 성분당 sigma^2 = T_c / m, T_c = species<k>_temperature / 2 (init.c, mode.c).
+     - 온도 (코드 에너지 단위): T_c = m <w_c^2>, w = v - 종 평균속도 (질량 가중), c = x, y, z 성분 하나.
+       = (2/3) x (1/2) m <w^2>. 1/2 은 빠지지 않았다. 분모는 3 N_s (3 N_s - 3 아님).
+2. 보고 값 (timeseries.csv, 진행 줄, species_energy.csv)
+   - temperature, T_species<k> = 2 T_c = species<k>_temperature 와 같은 규약 (입력한 값이 그대로 다시 읽히게).
+     이것은 k T 를 k T0 단위로 잰 값이다 (E_c / 2 단위).
+   - timeseries.csv 의 energy 열은 코드 에너지 단위 E_c 이다 (2 배 하지 않음).
+     그래서 같은 파일에서 energy / (N x temperature) 를 그대로 나누면 1/2 이 섞인다. 주의.
+   - species_energy.csv 의 k_s, u_st, u_total, e_total 은 1 입자당, 보고 온도 단위 (E_c / 2, 즉 x 2) 이다.
+     그래서 Maxwellian 종의 k_s = 1.5 T_species 이고, u/T 는 이 파일의 u 를 T_species 로 나누면 된다.
+3. 결합 상수
+   Gamma_s = e^2 / (r0 k T_s) 는 단위계와 무관한 무차원 수다. 두 단위계에서 같은 값:
+     코드 단위:  (coupling_gamma / 2) / T_c,s
+     보고 단위:  coupling_gamma / T_reported,s   (보고 단위에서는 e^2 = coupling_gamma, 질량 단위는 m0/2)
+   coupling_gamma 는 "보고 온도 1 인 종의 Gamma" 다. Wigner-Seitz 기준: Gamma_WS = Gamma / (3/(4 pi))^{1/3} = 1.612 Gamma.
+4. conventional 모드 (run_mode=conventional): 위의 2 배가 없다. temperature_report_scale = 1,
+   gamma 와 species temperature 를 입력 그대로 쓴다 (T = m <w_c^2>).

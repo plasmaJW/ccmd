@@ -1,0 +1,303 @@
+Multi-GPU: one run over several GPUs                          md-sim-55 .. 68, 2026-11-14
+================================================================================
+Goal: one run with N >~ 1e6, where one GPU is too slow. (Many runs with N ~ 4e4 are better served
+by one run per GPU.) Stages:
+
+  A. replicated all-pairs, one node          md-sim-55               gpu_count=G
+  B. FMM over the GPUs of one node           md-sim-58 (B1, replicated data)   gpu_count=G
+  C. several nodes (MPI)                       md-sim-64
+
+Stage A exists to build and check the parts every later stage needs: the device list, replicas of
+the state on the other GPUs, peer copies, launching on every GPU from one host thread, and a test
+that the split run equals the single-GPU run. All-pairs is O(N^2), so stage A itself is useful
+only up to N ~ a few 1e5.
+
+Stage A (md-sim-55)
+-------------------
+Input:   gpu_count=G      (default 1; 1 to 8)
+         needs backend=gpu and force_method=allpairs or images (fp64 or pair_precision=mixed).
+         With ewald or fmm it is an input error (those run on one GPU).
+         The job must see G GPUs (CUDA_VISIBLE_DEVICES). GPU 0 of the run is the device the
+         process starts on; the others follow in device order.
+
+Method (replicated data; include/gpu_multi.h, src/gpu_multi.cu, src/force_kernel.cu):
+  - GPU 0 holds the whole state and does the integration (kick, drift, B rotation) and the
+    downloads for output, exactly as with one GPU.
+  - Every other GPU holds a copy of the positions (fp64) or fixed-point positions (mixed) and of
+    the charges.
+  - A force call: (1) copy the positions GPU 0 -> the others, (2) every GPU runs the all-pairs
+    kernel for its own range of particles [i0, i1) against all N, (3) copy the forces of each
+    range back to GPU 0. The ranges are whole blocks, as equal as possible.
+  - The potential (FP64, output steps and species_energy) is split the same way.
+  - One host thread. Kernel launches are asynchronous; peer copies (cudaMemcpyPeer) are
+    serialized with the kernels of both devices.
+
+Result is independent of gpu_count
+  The sum over partners j for a particle i uses the same tiles in the same order on any GPU, so
+  forces, energies, CSVs and state files are byte-identical to gpu_count=1. A chain may change
+  gpu_count between segments. run_info.txt records gpu_count_used.
+
+Cost per force call (data moved between GPUs)
+  fp64: 24 N bytes out, 24 N bytes x (G-1)/G back.   mixed: 24 N out (fixed point), same back.
+  N = 1e6: 24 MB out. The kernel itself takes seconds there, so the copies do not matter.
+
+Measured (2x RTX 4090, 2026-11-13; make gpu-multi-bench)
+  one all-pairs force call (minimum image), block 256; forces and potential bit-identical on 2 GPUs
+     N        mixed 1 GPU   2 GPUs    x        fp64 1 GPU   2 GPUs    x
+     16384       2.55 ms     2.72    0.94        54.7 ms     54.7    1.00
+     65536      19.6        10.6     1.86       445         218      2.04
+     262144    311         155       2.01
+     1048576  4988        2455       2.03
+  - peer copies go through host memory: GeForce 4090s have no peer-to-peer access. Still small
+    next to the kernel at every N above.
+  - Small N (16384): no gain because the GPU is not full, not because of the copies. 16384
+    particles = 64 blocks of 256 threads for 128 SMs; each block loops over all N partners, so
+    the time is that of one block, and giving each GPU 32 blocks does not shorten it (fp64:
+    exactly x1.00). A split of the partner loop (j) as well would help here; not needed for the
+    goal (large N).
+  - x2.03-2.04 > 2 at large N: the half problem fits the caches slightly better.
+  - md_sim_gpu runs (make gpu-multi-test): gpu_count=2 == gpu_count=1 byte for byte for fp64,
+    mixed, images, N = 1777 with block 64, and a 9-segment chain on 2 GPUs.
+
+Limits of stage A
+  - Memory is not divided: every GPU holds all positions (not a limit for all-pairs sizes).
+  - Integration stays on GPU 0 (O(N), negligible next to the O(N^2) force).
+  - Same GPU model assumed: ranges are equal. Two different GPUs work but the slower one sets
+    the time.
+
+Tests (need 2 or more GPUs; with fewer they print SKIP)
+  make gpu-multi-test ARCH=sm_89 [G=2]     tests/test_multi_gpu.sh: gpu_count=G == gpu_count=1
+        byte for byte (fp64, mixed, images, N not a multiple of the block, chain), input errors
+  make gpu-multi-bench ARCH=sm_89 [M="G Nmin Nmax fp64Nmax"]   tests/bench_multi_gpu.cu:
+        force-call time on 1 .. G GPUs, forces and potential bit-identical
+
+Stage B (plan)
+--------------
+FMM (ws=2, p=8, mixed) over the GPUs of one node, for N >~ 1e6. Two candidate designs:
+  B1. replicated data: every GPU has all positions and builds the same tree; the target leaves
+      are divided, so M2L, L2P and P2P are split. Same communication as stage A (positions out,
+      forces back), and the result can again be bit-identical to one GPU. Memory not divided.
+  B2. domain decomposition: every GPU owns the particles of its part of the box (Morton range),
+      halo leaves for P2P, boundary multipoles for M2L, particles migrate. Memory divided; the
+      step to several nodes (stage C). Bit-identity with one GPU is not expected.
+Measured (RTX 4090, 2026-11-13, md-sim-56 make gpu-fmm-phases), FMM ws=2 p=8 mixed,
+ms per force call at the fastest leaf level (auto level +-1 tried):
+     N         lev  /leaf   sort    up     m2l    l2p    p2p   total   B/particle  2-GPU copies
+     262144     4    64     0.11    9.9   22.3    1.5   17.1    51.0     408         1.31 ms
+     1048576    5    32     0.29   37.6  160.8    7.6   40.6   247.0     416         3.65 ms
+     4194304    5   128     2.02  142.5  162.0   21.0  460.8   788.3     314        13.78 ms
+  - memory: ~300-420 B per particle at the best level -> one 24 GB GPU holds ~5e7 particles.
+    Memory does not force a domain decomposition for N up to ~1e7.
+  - copies (positions out, half the forces back, through host memory, 7-11 GB/s): 1.3-1.7 % of
+    the call.
+  - M2L costs the same at a given level for any N (161 ms at level 5, 1302 ms at level 6): at 1e6
+    it is 65 % of the call. P2P grows with particles per leaf. Both split by target cell/leaf.
+  - "up" (P2M + M2M) is 15-19 % and grows with N: P2M recomputed every harmonic of every particle
+    for each of the 45 coefficients in FP64. md-sim-57 computes them once per particle (same
+    arithmetic, same summation order -> bit-identical forces); expected to become a few %.
+
+Decision (2026-11-13): B1, replicated data.
+  - every GPU: positions (or fixed-point positions) from GPU 0, the same sort, the whole upward
+    pass (cheap after md-sim-57; no multipole exchange needed);
+  - split by target: M2L/L2L for the cells that are ancestors of the GPU's leaves (Morton range of
+    leaves; upper levels overlap a little), L2P and P2P for its leaves;
+  - forces of the GPU's particles back to GPU 0; every value computed by the same function in the
+    same order as on one GPU -> bit-identical to gpu_count=1 (the stage A test applies unchanged).
+  - bound from v20 (everything but sort/up split, copies added): x1.7-1.9 on 2 GPUs before the
+    P2M fix, closer to x1.9 after.
+  B2 (domain decomposition) only if several nodes are needed (stage C).
+
+Earlier criteria (kept for the record):
+Which one first is decided after the stage A measurements (done, above) and a time and memory
+breakdown of the single-GPU FMM at N = 2.6e5, 1e6, 4e6 (md-sim-56: make gpu-fmm-phases):
+  - if the FMM at 1e6 fits one GPU comfortably and the stages that split by target leaf (M2L,
+    L2P, P2P) dominate while the copies (positions out, forces back, host-staged) are a few
+    percent: B1 (replicated) gives ~x2 with the stage A layer and stays bit-identical to 1 GPU.
+  - if the sort / P2M / M2M (done on every GPU in B1) are a large part, or memory per particle
+    limits N on one 24 GB GPU: B2 (domain decomposition).
+
+Stage B1 (md-sim-58): FMM over the GPUs of one node, replicated data
+--------------------------------------------------------------------
+Input:   gpu_count=G with force_method=fmm (any fmm_p/ws/level, fp64 or pair_precision=mixed,
+         level tune, species_energy, stress). Ewald stays one GPU (input error).
+Method (src/fmm_gpu.cu: gpu_fmm_init builds one FMM state per GPU; run_multi):
+  - every GPU gets the positions of GPU 0 (charges at set-up and after every charge change),
+    builds the same tree (keys, radix sort, gather), the whole upward pass (P2M, M2M; cheap since
+    md-sim-57) and the periodic background;
+  - the target leaves are split into slabs of whole x columns (leaf c = (ix ns + iy) ns + iz):
+    GPU h takes ns h / G <= ix < ns (h + 1) / G. It does M2L/L2L for the cells over its slabs (their
+    ancestors; upper levels overlap a little when G does not divide the columns), L2P and P2P for its
+    leaves, and writes the results in sorted order into a buffer;
+  - GPU 0 gathers the slices of the sorted buffers (all GPUs sort identically) and scatters them to
+    the original order (the forces, or the scratch of a potential call: md-sim-53 rule kept).
+  - fewer x columns than GPUs (small levels): only min(G, ns) GPUs get a slab.
+Result is independent of gpu_count: every value is computed by the same function in the same order
+as on one GPU -> forces, CSVs, state files byte-identical (tests/test_multi_gpu.sh section 6).
+Cost: per call positions out (24 N B) and 32 N (G-1)/G B back; the tree, upward pass and background
+are repeated on every GPU (sort + up = 1-2 % of the call on a 4090 after md-sim-57).
+Expected on 2x 4090 (v21 numbers): N = 1e6 216 ms -> ~115 ms (x1.9 bound); measured below.
+Memory: every GPU holds a full FMM state (~300-420 B per particle) + 4 N doubles.
+Checks: make gpu-multi-test (now with FMM), make gpu-fmm-phases (FMM on 1..G GPUs, bit-identity).
+
+Measured on a GH200 cluster (GH200 x4 per node, md-sim-57, 2026-11-13)
+  - GPUs connected by NVLink (nvidia-smi topo: NV6 between all four), peer copies direct,
+    109-131 GB/s (4090 x2: through host memory, 7-11 GB/s).
+  - stage A, gpu_count 4 and 2 == 1 byte for byte. All-pairs force call (ms, 1 -> 2 -> 3 -> 4 GPUs):
+      mixed N 262144:   116 -> 63.4 -> 48.5 -> 35.7  (x3.25)
+      mixed N 1048576: 1739 -> 892  -> 628  -> 468   (x3.72)
+      N 16384 / 65536: x0.93-1.19 only -- the GPU is not full (65536 = 256 blocks for 132 SMs; per GPU
+      fewer blocks than SMs from 2 GPUs on), not the copies.
+  - one GH200, FMM p=8 ws=2 at the fastest level (ms): mixed N 1.05e6 104 (level 4), 4.19e6 346 (5),
+    1.68e7 1872 (6; M2L 79 %); fp64 1.05e6 174, 4.19e6 558. Memory 314-340 B/particle. Upward pass
+    < 1 %. 2-GPU copies 0.25 % of the call -> B1 bound x1.99 per 2 GPUs.
+  - New P2M vs md-sim-56 on sm_90: forces differ by 7e-19 .. 1.2e-17 of max|F| (FMA contraction, see
+    tests/bench_fmm_phases.cu); bit-identical on sm_89. So on GH200 the trajectories of md-sim-57 and
+    later differ bitwise from md-sim-56 and earlier (physically the same): one binary per chain.
+
+Stage B1 measured (FMM p=8 ws=2, fastest level, forces bit-identical to 1 GPU in every case)
+  4090 x2 (host-staged copies; md-sim-58), mixed:
+     N 2.6e5 (lev 4)  41.8 -> 26.1 ms  x1.61        N 1.05e6 (lev 5) 217 -> 120 ms  x1.82
+     N 4.19e6 (lev 5) 654  -> 355 ms   x1.84
+  GH200 x4 (NVLink; md-sim-59), ms for 1 / 2 / 3 / 4 GPUs:
+     mixed N 1.05e6 (lev 4)  104.2 / 59.6 / 50.8 / 37.2   x2.80 on 4 (efficiency 70 %)
+     mixed N 4.19e6 (lev 5)  345.2 / 183.0 / 132.5 / 102.7 x3.36 (84 %)
+     mixed N 1.68e7 (lev 6) 1872 / 977 / 698 / 534       x3.51 (88 %)
+     fp64  N 1.05e6 (lev 4)  175.2 / 100.0 / 80.6 / 63.2  x2.77 (69 %)
+     fp64  N 4.19e6 (lev 5)  558.1 / 292.2 / 210.0 / 159.5 x3.50 (87 %)
+  The copies (0.4 % of the call) and the repeated tree + upward pass (~2 ms at 1e6) do not explain
+  the loss at N 1e6 (10.8 ms over the ideal on 4 GPUs). Open question; candidates (hypotheses):
+    (a) P2P short of blocks: one block per target leaf (p2p_split 1 when nleaf >= 512); level 4 has
+        4096 leaves, so 1024 blocks per GPU on 4 GPUs -- the same effect as all-pairs at small N.
+        Raising the split per GPU would change the summation order: not bit-identical to 1 GPU.
+    (b) waiting: helpers start after the position copies; GPU 0 gathers and scatters at the end.
+    (c) uneven slabs: 3 GPUs on 16 x columns get 5/5/6.
+  md-sim-60: the bench prints the stages of every GPU and the whole call on GPU 0 (gather + wait =
+  call on GPU 0 - slowest GPU) for every G, and BENCH_SPLIT=s repeats with p2p_split s (diagnostic).
+
+Where the time goes (4090 x2, md-sim-60; mixed, ms)
+  N 1.05e6 level 5: 1 GPU 216; 2 GPUs 119.3 (ideal 108); one timed call:
+     GPU 0: sort 0.31 up 4.18 m2l 81.70 l2p 5.50 p2p 21.77 = 113.5    (1 GPU: m2l 160.4, l2p 7.6, p2p 41.6)
+     GPU 1: sort 0.29 up 4.00 m2l 78.81 l2p 5.19 p2p 20.17 = 108.5
+     call on GPU 0 115.4 (gather + wait 1.9); wall 119.3 (positions through host memory before GPU 0
+     starts, ~3.9)
+  -> M2L and P2P halve within 2 %. The 12 ms over the ideal: repeated sort + upward pass ~4.5 (the
+     4090's weak FP64; 0.7 on GH200), L2P running a thread for every particle and filtering (+1.7),
+     gather + wait 1.9, position copies ~3.9 (host-staged; ~0.4 over NVLink).
+  N 2.6e5 level 4 (64 per leaf): M2L 13.0-13.4 per GPU vs 11.2 ideal (level-4 M2L does not fill the
+     GPU with half the cells). P2P split 2 (diagnostic): 2 GPUs 26.1 -> 24.9 ms; at 1e6 no change.
+  So on the 4090 hypothesis (a) is minor. On GH200 at N 1e6 the best level is 4 (256 per leaf, P2P
+  70 % of the call), 1024 leaves = blocks per GPU on 4 GPUs: (a) remains the candidate there.
+md-sim-61 (bit-identical changes):
+  - L2P and the P2P reduction run over the GPU's own sorted range only (grid-stride).
+  - P2P target split R: when a GPU has fewer than 8 P2P blocks per SM and the leaves hold more than
+    one tile (128) of targets, R blocks share the target tiles of a leaf. Every target still sums
+    the same sources in the same order: results do not depend on R (tests/test_multi_gpu.sh, level 1;
+    bench BENCH_TSPLIT=R checks bit identity). The source split p2p_split is unchanged.
+
+4090 x2 (md-sim-61): all PASS, results bit-identical with R forced to 2. The l2p column
+per GPU did not drop (5.2-5.9 ms at N 1e6 level 5; 1 GPU 7.6): it also holds the background sum,
+which one thread did over all leaves (repeated on every GPU, ~2.8 ms at level 5, ~10x more at
+level 6). md-sim-62: the block reads the leaf sums into shared memory and five threads add them in
+the same leaf order (bit-identical; bench A/B gpu_fmm_set_bg_old). Helps one GPU as well.
+At N 4.19e6, 2 GPUs: gather + wait 7.0 ms (48 MB of results through host memory).
+
+Stage C (md-sim-64): one run over several nodes (MPI), replicated data
+----------------------------------------------------------------------
+Build:   make md_sim_gpu_mpi [ARCH=sm_90] (nvcc with mpicxx as host compiler, or MPI_INC=/.../include
+         MPI_LIB=/.../lib); make md_sim_mpi (CPU, for tests of the layer).
+         Without -DMD_HAVE_MPI (md_sim, md_sim_gpu) src/mpi_layer.c is a stub for one process and
+         nothing changes.
+Launch:  one rank per node, each with its gpu_count GPUs, e.g. on Slurm
+             srun -N 2 --ntasks-per-node=1 ./md_sim_gpu_mpi run.in        (run.in: gpu_count=4)
+         Several ranks on one node also work (rank l takes devices l*gpu_count ..; if Slurm gives each
+         rank only its own GPUs, device 0). GPU over MPI needs force_method=fmm; the CPU binary over
+         MPI computes all forces on every rank (redundant: a test of the layer, not a speed-up).
+Method (src/mpi_layer.c, src/main.c, src/fmm_gpu.cu):
+  - every rank holds the whole state and integrates it exactly like one process. Rank 0's parameters
+    (after MD_WALL_LIMIT / MD_CHECKPOINT_SECONDS) and initial state are broadcast at start-up.
+  - force call: the target leaves (x columns) are split over the ranks x gpu_count GPUs (global slot
+    rank*G + h, Ge = min(ranks*G, 2^level) slots get columns). Inside a rank as in B1 (helpers -> the
+    primary's sorted result buffer); then the ranks exchange their sorted slices through host memory:
+    own slice D2H, MPI_Allgatherv in place (pinned buffer of 32 N B), the other slices H2D, scatter.
+    No CUDA-aware MPI needed. A rank without columns still sorts (it scatters what it receives).
+  - every value is computed by the same function in the same order as on one GPU: the run is byte-
+    identical to md_sim_gpu with gpu_count=1, for any number of ranks -- if all nodes have the same GPU
+    model and run the same binary. At every output step the ranks compare the potential energy and a
+    hash of all positions and velocities; a difference stops the run with a message.
+  - files: rank 0 writes the run folder; ranks > 0 write the same files into a private scratch folder
+    ($MD_MPI_RANK_TMP, else $TMPDIR, else /tmp; their stdout too), removed at the end
+    (MD_MPI_KEEP_RANK_DIRS=1 keeps it). Errors go to stderr of every rank.
+  - collective decisions: stop if any rank got a signal, the test hook MD_TEST_STOP_EVERY, or rank 0's
+    wall_limit (one MPI_Allreduce of an int per step); periodic checkpoints by rank 0's clock; whether a
+    continuation appends (decides whether step 0 is an output step) by rank 0; the FMM level tune
+    (fmm_level_select=tune) by rank 0 alone on its own gpu_count GPUs without MPI, its choice to all.
+  - a failing rank calls MPI_Abort (the others may wait in a collective call). Exit 3 (stop with
+    checkpoint) is reached by all ranks together after a barrier, so a launcher that kills the job on
+    the first non-zero exit cannot cut rank 0's restart.in short.
+  - restart.in is the same as from one process; the continuation may run on another number of nodes
+    (or on one node with md_sim_gpu): the trajectory does not change.
+Cost (estimates): per force call 32 N B gathered (N 1.68e7: 540 MB), each rank
+  sends 32 N / ranks B; at ~20 GB/s between nodes and ~100 GB/s host<->GPU on GH200, N 1.68e7 on 2 nodes
+  ~15-25 ms against ~250 ms of force (4 GPU node: 495 ms) -> x1.8-1.9 per 2 nodes. At N 1e6 (36.7 ms on
+  one node) the repeated tree + upward pass and the M2L of the upper levels stay per GPU: x1.3-1.6.
+Memory per node: the B1 replicas (~300-420 B/particle per GPU) + 32 N B pinned host buffer.
+Limits: N < 5.3e8 (int counts of MPI_Allgatherv); Ewald, all-pairs and images on the GPU over MPI are
+  refused (stay on one node); free-space FMM is one GPU only.
+Tests: make mpi-test (CPU: serial == 1, 2, 3 ranks byte for byte, chains by the test hook and by rank
+  0's wall_limit with periodic checkpoints, divergence check; needs mpirun); make gpu-mpi-test
+  [NP=2 G=1] (GPU FMM over NP ranks x G == 1 GPU: fp64/mixed, levels 1-3, species_energy + stress,
+  chain, tune, divergence; BENCH_N="..." also times one process vs NP ranks).
+Checked in the workspace (x86, OpenMPI 4.1, 2 cores, no GPU): make mpi-test PASS; the GPU binaries
+  compile (sm_90).
+GH200 cluster (md-sim-64, 2 nodes x GH200 4, cray-mpich 9.1.0, Slingshot): all four PASS (CPU layer,
+  2 x 4, 2 x 1, 8 x 1 GPUs == one GPU byte for byte). Multi-node jobs there needed --exclusive.
+  The bench numbers of md-sim-64 were whole-run ms/step of 30-step runs (setup, two output steps and the
+  last state file -- 1.68e7 text lines -- divided by 30): one process 4 GPUs 211.6 / 491.6 / 1858 ms/step
+  for N 1.05e6 / 4.19e6 / 1.68e7 against force calls of 36.7 / 100.1 / 495 ms. They do not measure the
+  stepping; the 2-node ratios x1.66 / 1.26 / 1.19 are not the scaling.
+  The exchange (last call) took 4.1 / 18.8 / 73.6 ms for 32 N B = 34 / 134 / 537 MB (~7 GB/s).
+md-sim-65:
+  - "Stepping only: X ms/step" (force + integrate, timed with a device sync per step; without setup,
+    output steps and files) at the end of every run; tests/test_mpi_gpu.sh compares that.
+  - the exchange in parts, averaged over the calls: own GPUs finish, D2H, waiting for the slowest rank
+    (an MPI_Barrier before MPI_Allgatherv, which would wait there anyway), MPI_Allgatherv, H2D.
+  - MD_MPI_CUDA_AWARE=1: MPI_Allgatherv in place on the device buffer (no D2H/H2D, no pinned buffer).
+    Needs a CUDA-aware MPI: Cray MPICH with MPICH_GPU_SUPPORT_ENABLED=1 and libmpi_gtl_cuda linked
+    (make ... MPI_GTL="..."); OpenMPI with
+    OMPI_MCA_opal_cuda_support=true. Without those variables the run warns and uses host memory. All
+    ranks decide together. Same results (byte-identical) either way.
+md-sim-66: cray-mpich 9.1.0's libmpi_gtl_cuda.so needs libcudart.so.13; with CUDA 12.9 link the GTL only if
+  its libcudart major matches nvcc's (else host exchange). A CUDA-aware run that fails is reported as
+  SKIPPED in tests/test_mpi_gpu.sh (different numbers stay a FAIL).
+GH200 cluster (md-sim-65, host exchange, 2 / 4 nodes x 4 GH200): all PASS. Stepping only,
+  ms/step, 1 node (4 GPUs) | 2 nodes | 4 nodes: N 1.05e6 36.8 | 29.3 (x1.25) | 23.9 (x1.53);
+  N 4.19e6 99.8 | 76.8 (x1.30) | 87.1 (x1.15); N 1.68e7 494 | 339 (x1.46) | 344 (x1.44).
+  The exchange is almost all MPI_Allgatherv (D2H + H2D <= 3 ms, waiting <= 1.1 ms): N 1.68e7 72 ms on 2 nodes,
+  192 ms on 4 (2.7 x for 1.5 x the bytes received); 32 N B exchanged -> 3.7 / 2.1 GB/s received per rank,
+  against 25-50 GB/s of Slingshot. Without it the stepping scales (1.08 / 1.23 x the ideal on 2 / 4 nodes).
+  cray-mpich 9.0.1 and 8.1.33 have a GTL for CUDA 12 (9.1.0: CUDA 13).
+md-sim-67:
+  - a force call without potentials exchanges 3 doubles per particle (24 N B, packed on the primary;
+    k_pack3 / k_scatter3); a potential call 4 as before. Values unchanged (byte-identical).
+  - MD_MPI_EXCHANGE=p2p: MPI_Irecv/MPI_Isend of all parts to all peers at once instead of MPI_Allgatherv;
+    MD_MPI_CHUNK_MB=<MB> splits each part into messages of that size (md_mpi_exchange_p2p_d; checked
+    against MPI_Allgatherv by tests/test_mpi_exchange, in tests/test_mpi.sh). Rank 0's choice holds.
+  - tests/bench_mpi_bw: MPI bandwidth alone (host malloc / pinned / device buffers; Allgatherv, p2p, p2p
+    in chunks, 2-rank one way / both ways).
+  - tests/test_mpi_gpu.sh: BENCH_ONLY=1, BENCH_VARIANTS="p2p p2p:16 cuda cuda+p2p"; test folders carry
+    $SLURM_JOB_ID (two jobs in one folder used to delete each other's files).
+  Limit of the method: every node must receive the forces of all particles every step (24 N B); at
+  ~20 GB/s that is ~20 ms for N 1.68e7 whatever the number of nodes. Beyond that only a domain-
+  decomposed scheme (each node integrates its own particles, exchanges halos and multipoles) helps.
+GH200 cluster (md-sim-67, 2 / 4 nodes): bench_mpi_bw, 512 MB, GB/s received per rank:
+  cray-mpich 9.1.0 MPI_Allgatherv 3.8 / 2.1 (malloc or pinned, 1 or 72 CPUs per rank alike); p2p 44.6 /
+  40; 2 ranks one way 48.5. 9.0.1 with MPICH_GPU_SUPPORT_ENABLED=1: host Allgatherv 44.6 / 38, device
+  buffers 44.6-44.8 / 33.6-42. So the link is fast; the default Allgatherv of 9.1.0 is the slow part.
+  md bench, stepping only, ms/step (1 node = 4 GPUs one process):
+    N 4.2e6:  1 node 100.3 | 2 nodes allgatherv 72.6, p2p 60.8 (x1.65) | 4 nodes allgatherv 74.0, p2p 40.5 (x2.47)
+    N 1.68e7: 1 node 496.0 | 2 nodes allgatherv 321.7, p2p 273.0 (x1.82) | 4 nodes allgatherv 296.2, p2p 161.5 (x3.07)
+  p2p exchange 4.7 / 7.7 ms per call at N 1.68e7 (~40 GB/s); CUDA-aware (9.0.1 GTL) on top: -1.4 %.
+  N 1.68e7 on 4 nodes is 1.30 x the ideal; without the exchange 1.21 x (the work every rank repeats:
+  sort, tree, upward pass, integration of all N).
+md-sim-68: p2p is the default exchange (MD_MPI_EXCHANGE=allgatherv for the old one); the chunk is printed
+  in doubles (exact); tests/test_mpi_gpu.sh checks p2p (default), p2p in 10 kB messages and allgatherv.

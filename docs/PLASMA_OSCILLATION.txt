@@ -1,0 +1,94 @@
+random init 의 긴 파장 플라스마 진동                                          md-sim-77, 2026-11-22 (md-sim-78 에 7 절)
+================================================================================
+계기: GH200 평형 런 P5eq (OCP, FMM, N 1e5) 의 평형 운동 비등방 offset (Gamma 0.9 에서 a = M20_xx - (M20_yy + M20_zz)/2
+= -0.0019 +- 0.0003).
+도구: tools/analysis/modes_check.py. 시험: tests/test_modes_check.sh (make test).
+
+1. 현상
+   - init_mode=random 은 위치를 균일하게 독립으로 뽑는다. 그래서 전하 구조인자가 모든 k 에서 S(k) = 1 이다.
+   - 평형 플라스마는 긴 파장에서 S(k) ~ (k lambda_D)^2 << 1 이다 (완전 차폐).
+   - 그래서 가장 긴 파장 k = 2 pi/L 의 모드는 처음에 평형의 약 1/(k lambda_D)^2 배의 퍼텐셜 에너지를 가진다.
+     k 와 -k 짝 모드의 퍼텐셜 에너지는 U_k = (4 pi e^2/(V k^2)) |rho(k)|^2 이고, 보고 단위로
+     U_k / T = (1/(k lambda_D)^2) |rho(k)|^2 / N 이다. lambda_D^2 = T / (4 pi n e^2) (OCP, 보고 단위에서 1/(4 pi Gamma)).
+   - 이 에너지가 그 k 의 플라스마 진동 (주파수 ~ omega_p) 이 된다. 진동하는 동안 에너지가 밀도 (S) 와 세로 전하
+     전류 (RL) 사이를 오간다.
+   - 예: N 1e5 (L 46.4 r0), Gamma 0.9 에서 k lambda_D = 0.040, 1/(k lambda_D)^2 = 617.
+
+2. 왜 남는가
+   - 모든 입자의 Z/m 이 같으면 (OCP, 또는 같은 Z/m 의 혼합) 전하 전류 밀도는 운동량 밀도에 비례한다.
+     입자 사이 힘은 k -> 0 에서 전체 운동량을 보존하므로, 긴 파장의 전하 전류는 충돌로 거의 줄지 않는다.
+     남는 감쇠는 점성 몫 (k^2 에 비례) 과 Landau 감쇠 (k lambda_D 가 작으면 exp(-1/(2 k^2 lambda_D^2)) 로 0) 뿐이다.
+     점성 감쇠율은 k^2 에 비례한다. 그래서 감쇠 시간은 L^2 (곧 N^(2/3)) 에 비례해 길어진다 (6 절의 N 2048 에서 ~20 t0,
+     N 1e5 이면 그 약 13 배; 추정).
+   - Z/m 이 다른 혼합에서는 전하 전류가 운동량에 비례하지 않는다. 그래서 종 사이 마찰이 k -> 0 에서도 유한한 속도로
+     전류를 줄인다. 두 종 평형 런 Q5eq (Z 1/2, 같은 질량) 에는 들뜸이 없었다 (R 0.6-1.9). (이 설명은 추론이다.)
+   - rescale thermostat (종마다 배율 하나) 과 NHC (종마다 배율 하나) 는 진동의 운동 에너지와 열 운동 에너지를
+     같은 비율로 바꾼다. 진동만 골라 줄이지 않는다.
+   - Andersen 과 Langevin (md-sim-76) 은 입자마다 따로 작용한다. 그래서 집단 전류도 결합 시간 tau 로 줄인다.
+     예: tau = 1 t_p 로 50 t_p 면 e^-50 이다. posopt 의 2 단계 (모든 입자 재배정) 도 cycle 마다 전류를 지운다.
+
+3. 결과로 보이는 것
+   - 가장 긴 파장의 세로 전류 R_L = |J_L(k)|^2 / (열평형 값) 이 1 보다 훨씬 크다. 가로 전류 (shear) 는 1 근처다.
+     P5eq: Gamma 0.9 에서 60-310, 0.272 에서 4-100, 0.0909 에서 3-16. 대조인 GK Ewald (N 1e4, 생산 t > 360 t0) 는 1 근처다.
+   - 각 chain 의 축별 들뜸이 그 seed 의 처음 |rho(k)|^2/N 에 비례했다. 비 R_L / (|rho|^2/N) 는 Gamma 0.9 에서 180-330,
+     0.272 에서 26-70 이다. 이것은 1/(k lambda_D)^2 (617, 186) 의 0.2-0.35 배다.
+   - 축마다 들뜸이 다르므로 속도의 2 차 모멘트가 비등방이 된다. 운동 에너지 몫은 대략 sum_axes (R_L - 1)/(3N) 이다.
+     N 1e5, Gamma 0.9 에서 ~2e-3 T 이고, M20 의 offset 이 된다.
+     대각 방향 k = (1, 0, +-1) 2 pi/L 의 모드는 xz 성분을 만든다.
+   - N 이 작으면 (L 이 작으면) k lambda_D 가 커서 처음 들뜸이 작다. Landau 감쇠도 빨라진다.
+
+4. 권장 준비법 (평형 성질, 운동 비등방, 수송계수 런)
+   (a) thermostat_type=langevin (또는 andersen), thermostat_frame=species, thermostat_tau 0.1-1 t_p 로 준비한다.
+       종 흐름을 줄 실험이면 frame=species 가 흐름을 건드리지 않는다.
+   (b) 또는 이미 평형인 dump 에서 시작한다 (init_mode=file). 먼저 modes_check.py 로 그 dump 를 확인한다.
+   (c) random init + rescale 로 이미 돌린 자료는 modes_check.py 로 NVE dump 의 R_L 을 본다. 들뜸이 있으면 그 크기
+       (운동 에너지의 sum (R_L - 1)/(3N)) 를 영향의 상한으로 적는다.
+   - 시작에 다음 조건이면 화면에 Note 를 낸다 (md-sim-77). 계산은 바뀌지 않는다.
+     init_mode=random, posopt 없음, Yukawa 아님 (yukawa_kappa = 0), 모든 대전 종의 Z/m 이 같음,
+     k lambda_D < 0.3, 그리고 thermostat 이 없거나 rescale 또는 nhc.
+
+5. tools/analysis/modes_check.py
+   python3 tools/analysis/modes_check.py <state 파일 | run 폴더> ... [--L 상자] [--from-step S] [--max M] [--json out.json]
+   - run 폴더이면 dump/state_step*.in 중 thermostat_steps 뒤의 것 (NVE 부분) 을 최대 12 개 쓴다.
+   - k: 축 방향 3 개, 대각 6 개, 축 방향 2k 3 개.
+   - 출력:
+     S  = |sum q exp(ik.x)|^2 / sum q^2           (1 = 상관 없음, 평형 OCP ~ (k lambda_D)^2)
+     RL = 세로 전하 전류의 |.|^2 / 열평형 값        (평형이면 평균 1, 지수분포)
+     RT = 가로 두 방향의 평균                       (shear 흐름이면 >> 1)
+   - 축 방향 RL 의 평균이 1 + 4/sqrt(3 n_states) (열평형 평균의 4 표준편차, 최소 2) 를 넘으면 "EXCITED" 로 적는다.
+   - 주의: dump 간격이 플라스마 주기 t_p 의 정수배에 가까우면 늘 같은 진동 위상만 본다.
+     그러면 S 가 크고 RL 이 1 근처로 보일 수 있다 (밀도 쪽 위상). 들뜸은 S/(k lambda_D)^2 + RL 의 크기로 판단한다.
+     예: Gamma 1 에서 t_p = 2.507 t0 이다. dump 간격 2.5 t0 이면 거의 같은 위상이다.
+
+6. 예 (md-sim-77, CPU, Ewald, OCP N 2048 (L 12.70), Gamma 1 (k lambda_D 0.140, 1/(k lambda_D)^2 51), dt 0.02,
+   random seed 34001; thermostat 1250 step (25 t0 = 10 t_p) 뒤 NVE 1000 step (20 t0); dump 77 step 마다)
+   mode 에너지의 대리량 E_k/T ~ S/(k lambda_D)^2 + RL (축 x, y, z) 의 시간 변화:
+     step     77      308      616      924      1232     1540     1848     2250 (끝)
+     rescale  43/64/10 39/50/5 30/31/5  19/19/2  17/16/2  11/12/1  8/9/1    6/5/1
+     langevin 34/40/5  9/3/1   2/1/0    2/3/2    2/3/1    1/4/3    1/4/3    0/2/1
+     (langevin: thermostat_type=langevin, tau = 1 t_p, frame=species)
+   NVE 구간 14 dump 의 평균 (modes_check.py):
+     rescale  RL(axes) 5.42, 5.34, 0.53 (평균 3.76 -> EXCITED), RT 0.6-1.3
+     langevin RL(axes) 0.50, 1.45, 0.94 (평균 0.96 -> thermal)
+   - langevin 은 처음 들뜸을 약 3 t_p 안에 열평형 크기로 줄인다.
+   - rescale 은 들뜸을 지우지 못하고, 그 뒤의 감쇠는 물리적인 (점성) 감쇠뿐이다. 이 작은 상자에서는 ~20 t0 의 시간
+     척도로 준다. N 1e5 처럼 L 이 크면 훨씬 오래 남는다 (P5eq 에서 50 t_p 뒤에도 R_L 60-310).
+   - dump 간격 77 step = 1.54 t0 는 t_p = 2.51 t0 와 정수배가 아니다. (5 절의 주의 참고: 처음 시도한 250 step 간격,
+     dt 0.01 은 2.5 t0 로 t_p 와 거의 같아서 S 만 크고 RL 은 1 근처로 보였다.)
+
+7. 4090 확인 런 (md-sim-78 에 더함)
+   P5eq Gamma 0.9 s01 입력 그대로 (OCP, N 1e5, FMM, seed 34001, 준비 50 t_p, NVE 50 t0), md-sim-76, RTX 4090.
+   - R1 (rescale): 첫 dump 의 |rho(k)|^2/N = 0.513, 0.669, 0.964 (seed 로 미리 계산한 값과 같음). NVE R_L 99, 140, 250,
+     M20 a = -0.00168 +- 0.00047 (P5eq s01 재현). stress 의 a_K = -0.00338 +- 0.00094 (M20 의 2 배: 정규화 차이).
+   - R2 (langevin, tau 1 t_p): 6 t_p 안에 R 이 30 -> 1-2. NVE 의 9 개 R 0.29-2.75, a = +0.00008 +- 0.00081.
+   - R3 (두 종 50000 + 50000, 질량 1 과 5, Z 1, rescale): 모드 에너지가 감쇠 시간 약 4-5 t0 (1.7 t_p) 로 준다. 22 t0 뒤 열평형
+     크기. NVE 의 9 개 R 0.59-1.96. 2 절의 "Z/m 이 다르면 종 사이 마찰로 감쇠" 가 맞다.
+   모드 에너지 E_k = R_L + |rho(k)|^2 / (N (k lambda_D)^2) (k lambda_D = 0.040, 1/(k lambda_D)^2 = 617):
+     t (t0)      0           7.5         15          30          120 (준비 끝 근처)   182 (끝)
+     R1 x,y,z    318,413,595 256,368,534 269,385,581 273,386,585 232,334,549          201,282,475
+     R3 x,y,z    319,413,595 68,94,152   20,19,27    4,3,1       -                    (NVE R_L 0.8, 1.2, 0.6)
+   - 처음 퍼텐셜 에너지의 85-100 % 가 진동으로 넘어간다. rescale 은 그것을 거의 줄이지 않는다 (50 t_p 동안 8-20 %).
+     R1 의 감쇠 시간은 약 700 t0 (점성 감쇠; R3 의 약 150 배).
+   - 3 절의 관측 비 R_L / (|rho|^2/N) = (0.2-0.35)/(k lambda_D)^2 는 두 가지의 곱이다: R_L 은 운동 몫만 보므로 x 0.5
+     (운동-퍼텐셜 등분배), 그때까지의 느린 감쇠로 x 0.65-0.85. (md-sim-77 이전의 추정 "thermostat 이 진동 에너지를
+     함께 줄였다" 는 틀렸다.)

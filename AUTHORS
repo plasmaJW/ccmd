@@ -1,0 +1,8 @@
+CCMD authors
+
+Jawon Jo
+Jeong-Young Ji
+Min Uk Lee
+
+CCMD succeeds the CUDA Fortran MD code used in J. Jo et al., Phys. Plasmas 32,
+053902 (2025); its units, initialization and moment definitions are carried over.

@@ -1,0 +1,69 @@
+# ============================================================
+#  md_sim_gpu template: start from a Fortran DumpWrite pair
+#  usage:   ./md_sim_gpu input/run_gpu_fortran.in
+# ============================================================
+# Filled in for the Fortran run with
+#   Na=68266 ma=2 Za=1, Nb=13654 mb=3 Zb=1, alpha=0.01, rmin=0.01, dt0=1e-3.
+# Read docs/FORTRAN_INTEROP.txt first. The three things to check:
+#   1. species counts in the SAME ORDER as the Fortran run (first Na, then Nb)
+#   2. on load, "T as the Fortran code printed it" must match Temperature.csv
+#      at the same time
+#   3. the Fortran run used rmax=1.5L with explicit image sums; here it is
+#      minimum image, so the optimized state is only NEAR a minimum for this
+#      code's forces. Watch the first few hundred steps: temperature columns
+#      should stay flat and energy_health should stay at 1.
+
+backend=gpu
+gpu_block_size=256
+
+# --- physics ---
+run_mode=gamma
+coupling_gamma=0.01         # = Fortran alpha
+rmin2=0.0001                # = Fortran rmin^2
+# rmax2 not set = minimum image, no cutoff (see point 3 above)
+
+# --- time stepping ---
+dt=0.001                    # = Fortran dt0
+num_steps=10000             # N=81920: ~0.7 s/step -> ~2 h for 10000 steps
+
+# --- run folder ---
+# Every run gets its own folder:  <run_root>/<name>/<name>Data/  (timeseries.csv,
+# setup.in = copy of this file, run_info.txt) and <run_root>/<name>/dump/.
+# <name> = run_name if given, else D=YYYYMMDD+T=HHMMSS. Existing folders are
+# never overwritten (_2, _3 ... is appended).
+run_root=output
+# run_name=fortran_import          # uncomment to name the folder after the experiment
+
+# --- output ---
+output_interval=10          # = Fortran TempCalcStep
+
+# --- checkpoints ---
+dump_interval=2000
+dump_format=native
+
+# --- initial state: EDIT THESE THREE LINES ---
+init_mode=fortran_dump
+fortran_pos_file=PATH/TO/t=  X.XXXX_pos.csv
+fortran_vel_file=PATH/TO/t=  X.XXXX_vel.csv
+start_step=0                # = t / dt  (t from the dump file name), so the
+                            # step/time columns continue the Fortran clock
+
+# --- flow (optional): added to every particle of the species after loading ---
+# species0_drift=2.0,0,0
+# species1_drift=-2.0,0,0
+
+# --- species: order and values from the Fortran para.in ---
+# (temperatures are ignored for a dump -- the velocities are in the file)
+num_species=2
+species0_count=68266        # Na
+species0_mass=2.0           # ma
+species0_charge=1.0         # Za
+species1_count=13654        # Nb
+species1_mass=3.0           # mb
+species1_charge=1.0         # Zb
+
+# --- higher-order moments (default list = Fortran's M02..M32) ---
+# moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32
+# moment_frame=random       # random (each species about its own flow) | total (Fortran)
+# moment_interval=0         # 0 = same as output_interval
+# progress_seconds=10       # console progress line at most every 10 s

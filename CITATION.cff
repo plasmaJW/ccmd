@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use CCMD, please cite it as below."
+title: "CCMD: Coulomb-Collision Molecular Dynamics"
+abstract: >-
+  A GPU molecular dynamics code for Coulomb and screened-Coulomb (Yukawa)
+  plasmas that resolves Coulomb collisions between charged particles and
+  measures the collisional relaxation of velocity moments.
+type: software
+authors:
+  - family-names: Jo
+    given-names: Jawon
+    affiliation: "Pohang University of Science and Technology (POSTECH)"
+  - family-names: Ji
+    given-names: Jeong-Young
+  - family-names: Lee
+    given-names: Min Uk
+version: "78"
+date-released: "2026-11-27"
+license: GPL-3.0-or-later
+keywords:
+  - molecular dynamics
+  - plasma physics
+  - Coulomb collisions
+  - fast multipole method
+  - GPU
+  - CUDA

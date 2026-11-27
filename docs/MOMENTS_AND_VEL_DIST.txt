@@ -1,0 +1,137 @@
+md-sim: 진행 상황 표시, 고차 모멘트 출력, vel_dist (초기 속도분포 생성기)
+=======================================================================
+
+1. 진행 상황 표시 (progress line)
+---------------------------------
+output 스텝마다 계산되는 값으로 한 줄씩 출력합니다 (Fortran main loop 의
+"t= ... / totaltime", "(Ta,Tb)=", "Etotal=" 에 해당).
+
+  [ 33.3%] step 1000/3000  t=2.0000/6.0000  T=1.852927 (T0=2.656298 T1=1.044093)
+           E=1.32949757e+04  health=1.00000327  2.3 ms/step  elapsed 2s  ETA 5s
+
+  - step, t 는 전체 기준 (start_step 포함, 재시작해도 이어짐)
+  - T, T0, T1 은 timeseries.csv 와 같은 규약 (gamma mode 면 x2 된 값)
+  - health = sqrt((E0-U)/K), 1 에서 벗어나면 에너지 손실
+  - ETA = 지금까지의 평균 ms/step x 남은 스텝
+
+  progress_seconds=10    (기본) 최대 10초에 한 줄. 첫 스텝과 마지막 스텝은 항상 출력
+  progress_seconds=0     output 스텝마다 출력
+  progress_seconds=-1    끔
+
+  timeseries.csv 와 모멘트 파일은 매 줄마다 flush 하므로, 실행 중에도 바로
+  읽어서 그림을 그릴 수 있습니다. nohup 로그도 버퍼링 없이 바로 보입니다.
+
+
+2. 고차 모멘트 M^lk
+-------------------
+정의 (include/hermite.h, Ji & Held 2006 Eqs.(6)-(17)):
+
+  s      = w / v_T,   v_T = sqrt(2T/m) = sqrt(2<w^2>/3)
+  M^lk   = < P^l(s) L_k^(l+1/2)(s^2) >     (2006 논문의 무차원 M-hat)
+  P^0 = 1,  P^1 = s,  P^2 = ss - s^2 I/3,
+  P^3_ijk = s_i s_j s_k - (s^2/5)(d_ij s_k + d_ik s_j + d_jk s_i)
+  L_k^(a)(x) = sum_m (-1)^m (a+k)! / ((k-m)! (a+m)! m!) x^m      (Eq. 13)
+
+  2008 논문의 m^lk 은 M^lk / sqrt(sigma_k^l) (random velocity 기준).
+  sigma_k^l = sigma_l lambda_k^l, sigma_l = l!/(2l+1)!!, lambda_k^l = (l+k+1/2)!/(k!(1/2)!)
+  (sigma 값 예: M20 0.5, M21 1.75, M22 3.9375, M30 0.75, M02 1.875, M11 1.25)
+
+입력 키:
+  moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32   (기본값 = Fortran 과 같은 세트)
+  moments=none                      끔
+    l = 0..3, k = 0..9 아무 조합이나 가능 (예: M23, M33)
+  moment_interval=0                 0 이면 output_interval 과 같음
+  moment_frame=random               (기본) w = v - V_g : 각 그룹 자신의 유속 기준 (2008 논문)
+  moment_frame=total                w = v           : 전체 속도 기준 (Fortran, 2006 논문)
+
+  random frame 에서는 M01 = M10 = 0 이 항등적으로 성립하고, 각 species 의 열속(M11),
+  응력(M20) 등이 유속과 섞이지 않습니다. 유속 relaxation 런에서 species 별 M20 을 total
+  frame 으로 보면 유속 U^2 이 M20 에 그대로 들어가므로 random 을 권장합니다.
+
+출력 (Data 폴더, 즉 timeseries.csv 와 같은 폴더):
+  M<l><k>.csv      step,time, 그룹별 성분
+                   그룹: s0, s1, ... (species 별) 와 all (species 가 2개 이상이고 질량이
+                   모두 같을 때만 -- Fortran 코드가 계산하던 전체 계의 값)
+                   성분 순서는 Fortran 과 동일:
+                     l=1  x y z
+                     l=2  xx yy zz xy xz yz
+                     l=3  xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz
+                   대칭 traceless 이므로 독립 성분은 2l+1 개 (l=2: 5개, l=3: 7개) 이지만,
+                   Fortran 과 맞추기 위해 6개 / 10개를 모두 씁니다.
+  moments_ref.csv  그룹별 n, v_T, V (차원 있는 모멘트 = v_T^(l+2k) x M^lk)
+
+Fortran 출력과의 관계 (FlowInit 덤프로 검증, docs 밖의 스크립트):
+  all 그룹 + moment_frame=total 이 Fortran 의 M02.csv ... M32.csv 와 같은 양입니다.
+  차이: 1e-13 (M02, M1k, M2k, M3k), M03/M04 는 Fortran 의 반올림된 상수
+  (0.1666667, 2.46094) 때문에 1e-6 수준.
+  Fortran P13 의 상수항이 6.5675 로 되어 있는데 정확한 값은 6.5625 (= (9/2)(7/2)(5/2)/3!)
+  입니다. 그래서 Fortran M13 = 정확한 M13 + 0.005 x M10. 전체 계(all)는 M10 ~ 0 이라
+  영향이 거의 없지만, species 별로 유속이 있을 때는 0.005 x U/v_T 만큼 틀립니다.
+
+비용: O(N) 한 번 (GPU 런에서는 output 스텝에 이미 내려받는 속도를 사용). N=40960 에서
+12개 파일 계산은 ~12 ms (CPU 한 코어) 로, 스텝당 ~300 ms 인 힘 계산에 비해 무시할 만합니다.
+
+
+3. vel_dist: 고차 모멘트를 갖는 초기 속도분포 생성기 (stand-alone)
+-------------------------------------------------------------------
+빌드:  make vel_dist           실행:  ./vel_dist tools/vel_dist/vel_dist_example.in
+
+목표 분포 (Grad 전개):
+  f(s) = f_M(s) [ 1 + sum_lk (1/sigma_k^l) M^lk . P^l(s) L_k^(l+1/2)(s^2) ]
+  s = (v - drift)/v_T
+
+Fortran vel_dist 와 같은 Monte-Carlo rejection 방식이지만:
+  - 제안 분포를 Maxwellian 으로 (Fortran 은 [-vmax,vmax]^3 균일 → 대부분 버려짐).
+    GPU 없이 CPU 로 4만 개에 1초 내외.
+  - 상한 C 를 격자에서 찾고, 실행 중 r = f/f_M 이 C 를 넘으면 그 species 를 다시 뽑음
+    (Fortran 은 fmax = 1.1 고정).
+  - 아무 (l,k) 조합, 아무 성분이나 지정 가능 (Fortran 은 M2k 는 zz-xx, M3k 는
+    x(x^2-3y^2) 모양만 하드코딩). 각 species 따로 지정.
+  - fix_low_moments=on (기본): 아핀 변환으로 유속, 온도, M20 을 정확히 맞춤
+    (나머지 모멘트는 noise 수준으로만 바뀜).
+  - tries=K: seed, seed+1, ... 로 K 번 뽑아 목표와의 차이가 가장 작은 것을 사용
+    (Fortran driver 의 "M21/M20 < tol 될 때까지 seed 바꿔 반복" 에 해당).
+  - correct_iter=K: Grad 전개가 음수인 영역은 0 으로 잘리므로 실제 모멘트가 목표에서
+    벗어남 (예: M30=0.2 이면 ~0.17). 큰 pilot 샘플로 이 편향을 측정해 전개 계수를
+    보정. 잘리는 영역이 작을 때 (clipped mass < ~1e-3) 잘 수렴하고, M30 = 0.2 처럼 큰
+    경우에는 개선이 멈추면 그 시점의 최선을 사용하고 알려줌.
+  - 보고서: 지정/비지정 모든 모멘트 (l<=3, k<=check_kmax) 를 목표, 측정값,
+    샘플링 noise, z = (측정-목표)/noise 로 출력. 비지정 성분은 |z|>2 인 것만 표시.
+    음수 영역 비율과 잘린 질량도 표시.
+
+입력 키 (tools/vel_dist/vel_dist_example.in 참고):
+  output=vel.csv                Fortran DumpWrite 속도 형식 (id, vx, vy, vz), id 1..N
+  report=...                    기본 <output>.report.txt
+  seed, tries, correct_iter, pilot(=400000), smax(=5), grid(=64), check_kmax(=3)
+  fix_low_moments=on|off
+  num_species=2
+  species<k>_count
+  species<k>_vT                 열속도 직접 지정, 또는
+  species<k>_temperature, species<k>_mass + temperature_convention:
+        physical : vT = sqrt(2T/m)   (Fortran 이 출력하는 T, md-sim conventional mode)
+        gamma    : vT = sqrt(T/m)    (md-sim gamma mode 가 보고하는 T)
+        예: Fortran Ta=1, m=1  ==  md-sim gamma T=2  ==  vT = sqrt(2)
+  species<k>_drift=ux,uy,uz
+  species<k>_M02=0.2                         l=0: 숫자 하나
+  species<k>_M11=0.22,0,0                    l=1: x,y,z
+  species<k>_M20=xx:0.1, zz:-0.1             l=2,3: 성분:값, 안 쓴 성분은 0
+  species<k>_M30=xxx:0.2, xyy:-0.2
+    tensor 는 traceless 여야 함 (xx+yy+zz=0; xxx+xyy+xzz = xxy+yyy+yzz = xxz+yyz+zzz = 0).
+    아니면 에러 메시지와 함께 중단. M00, M01, M10 은 count/temperature/drift 로 지정.
+
+md-sim 에서 쓰기:
+  init_mode=fortran_dump
+  fortran_pos_file=<위치 파일, 예: 위치 최적화된 덤프의 _pos.csv>
+  fortran_vel_file=vel.csv
+  species<k>_count 순서를 vel_dist 입력과 같게.
+  vel_dist 의 보고서 값은 md-sim 의 moment_frame=random 정의와 같으므로, 시작 스텝의
+  M<l><k>.csv 가 보고서의 "measured" 와 일치해야 합니다 (make test 에서 확인).
+
+
+4. 테스트 (make test 에 포함)
+------------------------------
+  tests/test_hermite.c     Sonine 점화식 = Eq.(13) 계수, Gauss-Hermite 정확 적분으로
+                           직교성과 1/sigma 정규화 확인 (Grad 전개가 자기 모멘트를 정확히
+                           재현), hm_compute = Fortran P11/P20/P31 공식
+  tests/test_vel_dist.sh   N=200000 에서 목표 재현 (worst |z| < 5), 그리고 vel_dist 출력을
+                           md_sim 으로 읽었을 때 md-sim 의 모멘트 파일 = vel_dist 보고서

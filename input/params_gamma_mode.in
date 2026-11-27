@@ -1,0 +1,21 @@
+# Gamma-mode example: weakly coupled one-species plasma, Gamma=1.0
+# box_length and gamma are DERIVED automatically -- do not set them here.
+
+num_steps=1000
+dt=0.001
+rmin2=0.01
+output_interval=10
+output_file=output/trajectory_gamma_mode.csv
+
+init_mode=random
+random_seed=12345
+
+run_mode=gamma
+coupling_gamma=1.0
+
+# species mass/temperature are RATIOS (m_a/m_0, T_a/T_0) in gamma mode
+num_species=1
+species0_count=1000
+species0_mass=1.0
+species0_charge=1.0
+species0_temperature=1.0

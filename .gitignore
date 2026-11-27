@@ -1,0 +1,28 @@
+# build artifacts
+*.o
+*.d
+md_sim
+md_sim_gpu
+tests/test_force_2particle
+tests/test_gamma_mode
+tests/test_rmax_cutoff
+tests/test_multispecies_init
+tests/test_fortran_roundtrip
+tests/scenario_rutherford
+tests/scenario_binary_orbit
+tests/scenario_two_species_relaxation
+tests/compare_cpu_gpu
+tests/gpu_trajectory_test
+tests/gpu_scaling
+tests/relaxation_compare
+
+# generated simulation output (keep the folder, ignore its contents)
+output/*.csv
+output/*.in
+!output/.gitkeep
+output/dumps/
+output/_*/
+md_sim_mpi
+vel_dist
+tests/nhc_ness
+output/*/

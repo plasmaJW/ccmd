@@ -1,0 +1,256 @@
+FMM 개발 상태 (fmm_dev_plan_v2 의 milestone 기준)                          (md-sim-40)
+================================================================================
+
+M1 (완료, md-sim-32): CPU 전개 연산자 5 종 + 단위 시험 V0
+  src/fmm_core.h        P2M, M2M, M2L, L2L, L2P, M2P(시험용). 복소 solid harmonics.
+                        모든 함수가 FMM_HD (host/device inline), 메모리 할당 없음, scratch 는 호출자가 준다.
+                        -> M3 의 GPU 커널이 같은 파일을 그대로 include 한다 (nvcc sm_89 로 컴파일 확인).
+  tests/test_fmm_expansions.c   V0 시험. make test 에 포함, make fmm-test 는 표와 연산자 비용까지 출력.
+  아직 force_method=fmm 은 없다 (M3). md_sim 의 동작은 md-sim-31 과 같다.
+
+규약 (자세한 식은 src/fmm_core.h 머리말)
+  R_n^m = r^n P_n^m e^{imφ}/(n+m)!,  I_n^m = (n-m)! P_n^m e^{imφ}/r^{n+1}
+  P_n^m 은 Condon-Shortley 위상 포함, m 은 부호 있음. 이 정규화에서는 이동 연산이 위상 인자 없는
+  합성곱이 된다:  R(a+b) = Σ R(a) R(b),  I(x-y) = Σ conj(R(y)) I(x).
+  M_n^m = Σ q conj(R_n^m(x_j - c)),  φ = Σ M I (M2P) = Σ L R (L2P).
+  M2L: L_k^l = (-1)^{k+l} Σ M_n^m I_{n+k}^{m-l}(c_L - c_M).
+  저장: (p+1)^2 개 전부 (m=-n..n). 실수장은 m>=0 절반이면 되지만, 참조판은 대칭식을 쓰지 않고 둔다
+  (더 빠른 판(M3, M5)을 이 판과 원소별로 비교하기 위해).
+  퍼텐셜은 순수 Coulomb (Σ q/r). soft core 는 P2P 에만 있다 (leaf 크기 >= 3 r0 >> r_min = 0.01).
+  힘 = -gamma q_i ∇φ (gamma 와 단위는 M3 에서 force_core.h 규약으로 연결).
+
+V0 결과 (이 컨테이너 CPU, gcc -O2; 모두 PASS)
+  1. 재귀식 vs 삼각함수 정의 (p=16)            R 1.3e-14, I 1.6e-14 (최대 상대)
+  2. 덧셈정리 1/|x-y| (p=36, |y|/|x|<=1/3)     3.4e-15
+  3. L2P/M2P gradient vs 중앙차분             7.6e-10 / 8.9e-10 (차분 오차 수준)
+  4. P2M->M2P vs 직접합, p=0..20              오차/이론한계 Q/(R-a)(a/R)^{p+1} 최대 0.084
+  5. M2M 정확성                               2.4e-15
+  6. P2M->M2L->L2P, p=0..22                   오차/한계 Q/(R-a-b)((a+b)/R)^{p+1} 최대 0.23,
+                                              p=22 에서 힘 상대 RMS 9.4e-14
+  7. L2L 정확성                               3.6e-15
+  8. 동차성 I(2x) = 2^{-(n+1)} I(x)           0 (2 의 거듭제곱이라 정확)
+  9. 전체 연쇄 P2M->M2M->M2L->L2L->L2P, 균일 octree 셀 배치 (셀 하나에 같은 부호 전하 64 개, 자식 8 개),
+     원천 셀 하나가 만드는 힘의 상대 RMS 오차 (배치 4 개):
+        offset d \ p        4        8       12       16       20     최악 수렴비 √3/|d|
+        (2,0,0) ws1 최근접  1.3e-02  1.8e-04  5.3e-06  5.9e-07  2.1e-08   0.866
+        (2,1,1)             6.3e-03  6.9e-05  1.2e-06  2.1e-08  1.2e-09   0.707
+        (2,2,2)             1.5e-03  4.8e-06  8.0e-09  7.3e-11  6.1e-13   0.500
+        (3,0,0) ws2 최근접  2.8e-03  6.0e-06  3.6e-08  7.0e-11  1.5e-12   0.577
+        (3,3,3)             3.9e-04  1.7e-07  7.5e-11  4.2e-14  1.5e-15   0.333
+     실측 차수당 감소율 (p 4..16): ws1 최근접 0.44, ws2 최근접 0.23 (최악 한계 0.87 / 0.58 보다 훨씬 빠름).
+     계획서 v2 의 "ws=1 최악 수렴비 ≈0.76" 은 이 정의(외접구 반지름 √3/2 두 개 / 중심거리 2)로는 0.87 이다.
+  연산자 비용 (1 core, μs/call, 단순 O(p^4)):  p=8: M2L 16, M2M 7.7, L2L 7.3;  p=12: M2L 47;  p=16: M2L 128
+
+이 결과가 말해 주는 것과 말해 주지 않는 것
+  - 연산자 5 종의 수학과 부호 규약은 확정. 오차는 이론 한계 아래에 있고 p 를 올리면 기계 정밀도까지 간다.
+  - 9 의 표는 "가장 가까운 M2L 셀 하나의 기여"에 대한 상대 오차다. 실제 FMM 의 힘 오차는 전체 힘
+    (P2P 근거리가 대부분) 대비이고 여러 셀의 오차가 더해진다. 목표(상대 RMS 1e-6)를 만드는 p 와 ws 는
+    M2 (V1: 자유 경계 FMM vs 직접합) 에서 정한다. 이 표로 보면 ws=1 은 p≈14-16, ws=2 는 p≈9-10 근처일 것.
+
+M2 (완료, md-sim-33): CPU reference FMM, 자유 경계 + 주기 경계 (V1, V2)
+  include/fmm.h, src/fmm_cpu.c   균일 octree, 상호작용 목록 (ws=1/2, 주기 경계는 이미지 포함), P2P 는 force_core.h
+                                 의 soft-core 쌍 함수, 힘과 에너지. OpenMP. 명료함 우선 (M3 GPU 의 비교 기준).
+  src/fmm_lattice.c              주기 경계의 먼 쪽 연산자: 상자 multipole 에 M2L 한 번 (격자 텐서 T) + 배경항.
+  tests/test_fmm.c               make test 에 포함 (약 7 s): 격자 텐서, Madelung, 자유=직접합, 주기=Ewald.
+  tests/fmm_accuracy.c           오차 대 p 측정 도구: make fmm-accuracy, 또는
+                                 ./tests/fmm_accuracy pbc <state 파일|N> <ws> <pmin> <pmax> <pstep> [ewald_tol]
+                                 ./tests/fmm_accuracy free <N> <ws> <pmin> <pmax> <pstep>
+  아직 force_method=fmm 은 없다 (M3 에서 GPU 판과 함께 연결).
+
+  주기 경계의 구성 (식과 유도: docs/fmm/fmm_m2_note_v2.pdf)
+    Ewald Green 함수 psi(r) (tinfoil, 배경, k=0 제거) 를 가까운 이미지 블록 (max|n_a| <= ws) 과 나머지로 나눈다.
+      psi(r) = sum_{near} 1/|r + nL| + c0 + (2 pi / 3V) r^2 + h(r)
+    r^2 항: 나머지 부분의 라플라시안이 배경 4 pi/V 이므로 계수가 정확히 정해진다 (비조화).
+    h: 4 차 이상의 조화 함수 -> 격자 텐서 T_n^m = sum_{far} I_n^m(nL) 로 M2L 한 번 (fmm_m2l_table).
+    T 는 Ewald 분할 + Hobson 정리로 계산하고 (가까운 이미지와의 차를 빼지 않으므로 고차에서도 정확),
+    alpha 무관성 3e-14, 직접 격자합 (차수 >= 12) 과 1.5e-13 (정규화 단위) 로 일치. xi(sc) = -2.8372974795.
+    1-3 차와 홀수 차는 대칭으로 0 (시험). 에너지 상수 c0 = T_0^0, 결과 에너지는 Ewald 규약 그대로.
+
+  V1/V2 결과 (relative RMS force error = sqrt(sum|dF|^2 / sum|F|^2); 2 core CPU 시간, leaf 당 ~64-80 입자)
+    주기, N=40960 실제 덤프 (run_gpu_fortran_dumps/state_step0000039000.in) vs Ewald tol 1e-14:
+       ws=1:  p=10 1.0e-05 | p=12 2.6e-06 | p=14 8.8e-07 (4.7 s) | p=16 1.6e-07
+       ws=2:  p=6  9.4e-06 | p=8  3.8e-07 (4.0 s) | p=10 3.3e-08 | p=12 2.7e-09
+    주기, N=32768 균일 무작위: 같은 수준 (ws=1 p=14 6.5e-07, ws=2 p=8 3.5e-07)
+    자유 경계, N=32768 균일 vs 직접합: ws=1 p=12 3.4e-07, ws=2 p=8 1.0e-07
+      (자유 경계는 같은 부호 전하 구름의 전체 장 때문에 RMS|F| 가 3 배 커서 상대 오차가 작게 나온다 -- 해석)
+    Madelung (sc/bcc/fcc, 배경 포함): Ewald 와 같은 기준값과 4e-8 (기준값 자릿수 한계), 완전 격자 힘 < 3e-10.
+    종별 순힘 오차 |sum_s dF|/N_s: ws=1 p=14 1.5e-7, ws=2 p=8 5.9e-8 (RMS|F|=13.2 의 1e-8 배 수준).
+    에너지: ws=2 p=8 에서 |dU|/N = 1.4e-7 (U/N = -0.385).
+
+  잠정 결정 (목표 상대 RMS 1e-6): ws=2, p=8 을 1 순위, ws=1, p=14 를 대안으로 M3 에서 GPU 시간으로 확정.
+    CPU 에서는 두 선택의 시간이 비슷하다 (4.0 vs 4.7 s). 나눠 보면 M2L+L2L 2.9 vs 4.4 s, P2P 1.1 vs 0.23 s
+    (ws=2 의 P2P 이웃 leaf 는 125 개, ws=1 은 27 개). GPU 에서는 P2P 가 가장 효율적인 커널이므로 ws=2 쪽이
+    유리할 것으로 예상한다 (측정 전, 가설).
+
+M3 1차 (md-sim-34): 단일 GPU FMM + force_method=fmm  -- GPU 에서는 아직 실행해 보지 못함 (이 개발 환경에 GPU 없음)
+  사용:  force_method=fmm   fmm_p=8   fmm_ws=2   (fmm_level=-1 자동, fmm_leaf=64 = leaf 당 목표 입자 수)
+         backend=gpu -> GPU FMM (fp64; pair_precision=mixed 는 무시하고 알림), backend=cpu -> CPU 참조판
+         Ewald 와 같은 문제 (주기, 중화 배경, tinfoil). rmax2 는 쓰지 않음. strict parser, md_check 반영.
+  src/fmm_gpu_core.h    커널마다 스레드 하나의 일을 FMM_HD 함수로 한 번만 쓴다. fmm_gpu.cu 는 이것을 __global__ 로
+                        감싸고, tests/emulate_fmm_gpu.c 는 같은 함수를 같은 순서의 CPU 루프로 돌린다.
+                        -> 색인, 표 배치, 데이터 흐름은 GPU 없이 검증됨 (make test). GPU 고유 부분은 launch 형태,
+                           CUB 정렬, 복사뿐.
+  src/fmm_gpu.cu        CUB DeviceRadixSort (안정 정렬) + 출력 원소당 스레드 하나, atomic 없음 -> 결정적
+                        (같은 입력이면 비트 단위로 같은 힘, 이어돌리기 == 한 번에). 모든 메모리는 init 에서 할당.
+                        커널: keys, sort, gather, leafstart, p2m(leaf x 계수), m2m, root(격자), m2l(+l2l)(셀 x 계수),
+                        bg, l2p(입자), p2p(입자, soft core, 최종 힘). 성능 최적화는 M5 (이 판이 비교 기준).
+  src/fmm_gpu_tables.c  host 에서 만드는 표: R(자식 오프셋 8 개), I(-o) (M2L 오프셋 (4ws+3)^3, 단위 셀),
+                        격자 텐서 T, 레벨별 h^d, h^-(d+1). 동차성으로 레벨마다 배율만 곱한다.
+  CPU 에서 확인된 것 (make test):
+    emulate_fmm_gpu   GPU 데이터 흐름 == CPU 참조판: 힘 상대 RMS <= 3.5e-15, 에너지 <= 2.5e-14 (부분합 크기 대비),
+                      주기/자유, ws 1/2, leaf 레벨 0-3, 두 번 호출 비트 동일
+    test_fmm_md.sh    md_sim force_method=fmm (cpu) 대 ewald (tol 1e-12), N=1024 40 스텝: 에너지 상대 차 1.6e-8
+    test_chain.sh     BASE_IN=input/params_backend_check_fmm.in 으로 CPU FMM 10 구간 이어돌리기 == 한 번에 (수동 확인)
+  GPU 에서 확인할 것:  make gpu-fmm-test, gpu-main-test (fmm 포함), gpu-fmm-chain-test
+  잎 레벨 0 정정: md-sim-33 의 fmm_init 은 leaf_level=0 을 "자동"으로 처리해서, test_fmm 의 "leaf level 0" 경우가
+    실제로는 레벨 1 이었다. md-sim-34 에서 leaf_level < 0 = 자동, >= 0 = 그 레벨로 고쳤고, 진짜 레벨 0 (트리 없음)
+    결과는 힘 1.6e-13, 에너지 2.2e-12 (M2 노트 v2 에서 정정).
+
+M3 GPU 첫 시험 (RTX 4090, 2026-10-28)
+  정확성: GPU FMM == CPU 참조판 -- 힘 7.4e-14 (주기, N=40960), 1.5e-15 (자유), 두 번 호출 비트 동일.
+    md_sim_gpu vs md_sim (fmm, N=1024 200 스텝): 온도/흐름 차 0, 에너지 5e-11. GPU 이어돌리기 30 구간 == 한 번에.
+    FAIL 1 건 (에너지 8.0e-12 > 1e-12) 은 시험 기준의 문제였다: 주기 경계 에너지 U = -47 은 근거리 +1.12e6 과
+    원거리 -1.12e6 의 차 (그 안의 c0 Q 항은 -7.3e7). GPU-CPU 차 |dU| ~ 5e-8 은 이 크기의 반올림 (2e-14).
+    기준 분모를 sum|pe_i| 에서 |E_near| + |E_far| 로 바꿨다 (md-sim-35, CPU 에뮬레이션 시험과 같은 기준).
+  정확도 (GPU Ewald tol 1e-12 대비, N=40960 무작위): CPU 측정과 같은 수준
+    ws=2: p=6 6.1e-6, p=8 2.9e-7, p=10 2.3e-8 | ws=1: p=10 6.3e-6, p=12 1.6e-6
+  속도 (ms/force, 중앙값): fmm ws=2 p=8 80.8 (M2L+L2L 51.5, P2P 25.9) | ws=1 p=12 57.1 (44.9, 5.7)
+    Ewald tol 1e-6: fp64 696, mixed 20.1 (정확도 2.7e-7) | all-pairs (최소 이미지): fp64 274, mixed 12.0
+    -> 4090 에서 1 차 FMM 은 Ewald fp64 의 8.6 배 빠르지만 Ewald mixed 보다 4 배 느리다.
+  병목: M2L 이 FP64 연산량에 묶여 있다 (ws=2 p=8: 2.7e10 flop / 51.5 ms = 0.52 TFLOP/s, 4090 FP64 최대
+    1.29 의 40%). P2P 는 FP64 1.6e10 쌍/s. 4090 은 FP64 가 FP32 의 1/64 이므로 FP64 FMM 에 불리한 GPU.
+  M5 (성능) 우선순위 (예상치는 가설): (1) P2P 혼합 정밀도 (force_mixed.h 재사용; all-pairs 에서 23 배) -> P2P ~3 ms,
+    (2) M2L 을 FP32 (선택) 또는 m>=0 절반 저장 + 오프셋 연산자 재사용으로 연산량 축소, (3) leaf 크기 재조정.
+  GH200 예상 (가설): FP64 가 4090 의 약 50 배라 FP64 FMM 그대로 수 ms -> Ewald mixed (14.1 ms) 보다 빠를 것.
+
+M5 1차 (md-sim-36): 4090 용 성능 개선 -- GPU 실측 전 (CPU 에뮬레이션으로 정확성 확인)
+  (1) 절반 계산: P2M/M2M/root/M2L 은 m >= 0 계수만 계산하고 m < 0 은 A_n^-m = (-1)^m conj(A_n^m) 로 채운다.
+      스레드 수와 M2L 연산량이 81 -> 45 (p=8). FP64 결과는 그대로 (에뮬레이션 == CPU 참조판, 1e-15).
+  (2) P2P: leaf 당 block (128 스레드), 근거리 leaf 의 입자를 shared memory tile 로 올려 계산 (FP64, mixed 공통).
+  (3) pair_precision=mixed 를 FMM 에도 적용:
+      - P2P: 64-bit 고정소수점 변위 + FP32 쌍 계산, tile 마다 FP32 합을 FP64 로 (all-pairs mixed 와 같은 방식).
+        고정소수점 차는 자동으로 최소 이미지이므로, 근거리 블록이 상자 절반 안에 들어갈 때
+        (한 변 leaf 수 >= 2 (ws+1)) 만 쓰고, 아니면 FP64.
+      - M2L: 정규화 M_n^m h^-n 과 단위 표 I(-o) 를 FP32 로, 원천 셀마다 보정(Kahan) FP32 합, 셀 사이 FP64.
+        보정 없는 FP32 합은 N=40960 덤프에서 4.6e-7 이었고, 보정 후 7e-8 (입력의 FP32 반올림 수준).
+      - 에너지 진단 호출은 항상 FP64 경로.
+      CPU 에뮬레이션 (같은 함수, 같은 순서), N=40960 덤프, FP64 대비 상대 RMS 힘 차:
+        mixed 전체 3.0e-7 (ws=2 p=8), 3.0e-7 (ws=1 p=12); 그중 P2P 2.9e-7, M2L (보정) 7e-8.
+      FMM 절단 오차 (ws=2 p=8, 3.8e-7) 와 합치면 Ewald 대비 약 5e-7 -> 목표 1e-6 안.
+  GPU 에서 확인할 것: A/A2/B 정확성, fp64/mixed 별 속도.
+
+GH200 시험 (md-sim-35, 2026-10-28)
+  정확성 전부 PASS (GPU==CPU 7.4e-14 (N=40960), 4.6e-14 (163840), 실제 평형 dump 5.7e-14, 1.2e-13).
+  ms/force:            N=40960   N=163840 | 4090 N=40960
+    fmm p8 ws2 fp64      25.88     77.49  |   80.8
+    Ewald 1e-6 fp64      46.33    419.11  |  696
+    Ewald 1e-6 mixed     14.19    121.38  |   20.1
+  -> GH200 에서도 N=40960 은 Ewald mixed 가 1.8 배 빠름 (가설이 틀림). N=163840 은 FMM 이 1.57 배 빠름.
+  M2L+L2L 이 84% (21.9 ms). 2.7e10 flop / 21.9 ms = 1.2 TFLOP/s 로 GH200 FP64 최대 (~67) 의 2%: 연산이 아니라
+  병렬도/지연에 묶여 있다 (레벨 3 에 셀 512 개 x 스레드 96 개 = 4.9 만 스레드뿐).
+
+M5 2차 (md-sim-37): M2L 병렬화
+  셀당 block 에 warp 8 개. warp g 가 상호작용 목록의 위치 q = g, g+8, ... 를 맡아 모든 계수 (lane = 계수) 의
+  부분합을 내고, 8 개 부분합을 warp 순서대로 더한 뒤 L2L 을 더한다 (결정적). 스레드 수가 셀당 256 개
+  (레벨 3 에서 13 만) 로 늘어 지연을 숨긴다. FP64/mixed 공통. CPU 에뮬레이션이 같은 분할을 따라 하며 통과.
+  기대 (가설): GH200 에서 M2L 이 수 배 빨라져 N=40960 에서도 Ewald mixed 와 비슷하거나 빠름. 4090 fp64 는
+  FP64 연산량이 한계라 절반 계산 (1.8 배) 이 주효과, mixed 는 FP32 라 이 병렬화의 효과가 크다.
+
+4090 시험 (md-sim-36): 정확성 전부 PASS (mixed vs CPU fp64 2.2e-7, 덤프 2.8e-7;
+  fp64/mixed 이어돌리기 30 구간 동일). N=40960 ms/force: fmm ws2 p8 fp64 70.3 (M2L 38.4, P2P 29.1),
+  mixed 17.2 (M2L 11.7, P2P 3.5; 정확도 3.6e-7) < Ewald mixed 20.1 (2.7e-7). ws1 p12 mixed 9.5 (1.6e-6).
+  mixed 오차는 p 를 올려도 2.2e-7 에서 멈춘다 (P2P FP32 의 바닥). N=1024 의 GPU FMM 은 leaf 8 개 = P2P block 8 개뿐이라
+  느려짐 (27 -> 34 ms/step) -- 작은 N 에서 GPU 를 못 채우는 문제, 본 계산 규모와는 무관.
+
+md-sim-38: N-scaling 벤치 (tests/bench_scaling.cu, make gpu-scaling-fmm),
+  N=32768 FMM 백엔드 비교 (make gpu-main-test-large).
+
+md-sim-38 결과 (4090 + GH200): N=40960 에서 FMM mixed 가 Ewald mixed 보다
+  빠름 (4090 10.7 vs 20.3 ms, GH200 9.3 vs 14.2 ms), 교차 N (mixed 끼리) 4090 ~16,000, GH200 ~30,000.
+  남은 것: 작은 N 에서 느림 (leaf 가 적어 P2P block 이 적음; 상자가 작으면 mixed 근거리가 FP64), GH200 에서 leaf
+  레벨 전환이 이름.
+
+md-sim-39 (M5 3차):
+  (1b) 상자가 작을 때의 mixed 근거리. 한 변의 leaf 수 < 2 (ws+1) 이면 근거리 영역이 상자를 감싸서 같은 source leaf 가
+       여러 image 로 (sh = m L) 나온다. 고정소수점 차이는 minimum image 만 주므로 md-sim-38 은 이때 근거리를 FP64 로
+       했다. 이제 dx = dmin + kk L, kk 는 24 bit 위치로 만든 대략값에서 정수로 정한다 (fmmg_imgdiff_f). L/2 보다 가까운
+       쌍은 kk = 0 이라 정확한 고정소수점 변위 그대로. CPU 에뮬레이션: level 0, 1, 2 (ws 1, 2) mixed vs fp64 1.4e-7.
+  (1c) 작은 N 의 P2P 병렬도. leaf 가 512 개보다 적으면 한 target leaf 의 근거리 offset ((2ws+1)^3 개) 을 여러 block 에
+       나눠 계산하고 (p2p_split), 부분합을 정해진 순서로 더한다 (k_p2p_reduce). split 수는 N, level, ws 로만 정해져
+       GPU 종류와 무관하고, atomic 이 없어 결정론 유지. split=1 은 md-sim-38 과 같은 순서.
+  (2)  leaf 레벨 선택: fmm_level < 0 이고 fmm_level_select=tune (기본, GPU 백엔드) 이면 시작할 때 fmm_leaf 규칙의
+       레벨과 그 위아래 레벨로 힘을 재서 (warm-up 1 회 + 3 회 중앙값) 가장 빠른 레벨을 쓴다. 이웃 레벨은 3% 넘게
+       빠를 때만 고른다. 쓴 레벨은 restart.in 에 fmm_level= 로 들어가 이어돌리기가 같은 레벨을 쓴다 (레벨이 다르면
+       반올림이 달라 궤적이 갈라진다). fmm_level_select=leaf 는 md-sim-38 규칙 (CPU 백엔드는 항상 이것).
+  GPU 시험: tests/bench_level.cu (make gpu-bench-level).
+  결과 (4090, GH200): 정확성·결정론·이어돌리기 모두 PASS. P2P 분할은 두 GPU 모두
+  크게 빨라짐 (N=1024 level 1: 4090 10.1 -> 2.7 ms, GH200 8.4 -> 2.6 ms). tune 은 늘 가장 빠른 레벨 또는 1% 안.
+  작은 상자 mixed 근거리 (1b) 는 4090 에서 0.38-0.96 배 (빨라짐), GH200 에서 1.01-1.43 배 (느려짐).
+
+md-sim-40: 작은 상자 근거리 방식도 tune 이 고른다.
+  새 key fmm_smallbox = auto | image | fp64 (기본 auto). mixed 이고 한 변의 leaf 수 < 2 (ws+1) 인 레벨에서만 의미가
+  있다. auto + fmm_level_select=tune 이면 후보 레벨마다 두 방식을 모두 재서 (레벨, 방식) 을 함께 고른다. 기준은
+  fmm_leaf 규칙 레벨의 image 방식이고, 다른 조합은 3% 넘게 빠를 때만 고른다. tune 을 하지 않으면 auto = image.
+  고른 방식은 restart.in 에 fmm_smallbox= 로 들어간다 (반올림이 달라지므로 이어돌리기가 같은 방식을 써야 함).
+  md-sim-39 의 restart.in (fmm_smallbox 없음) 은 image 로 이어진다 = md-sim-39 와 같은 계산.
+
+md-sim-45: M4 (GH200 동역학 검증) 통과 -> FMM ws=2 p=8 mixed 를 N >= 3만 연구 런의 표준으로 한다.
+  흐름 감쇠율 nu_FMM/nu_Ewald - 1 = +0.6 +- 1.5% (T1, 32 쌍), +1.0 +- 1.6% (T8, 16 쌍); energy drift 는 Ewald mixed 의
+  0.7-1.5 배; 비용 FMM/Ewald = 0.65 (GH200, N 40960, 레벨 3). tune 은 연구 런 177 개 모두 레벨 3 을 골랐다.
+  표시 수정: run_info.txt 가 FMM 런을 "allpairs (minimum image)" 로 적던 것, tune 이 작은 상자가 아닌 레벨에서도
+  "small-box near field" 를 적던 것. 계산은 그대로.
+  compare_fmm_gpu A2 (mixed GPU vs fp64 CPU) 는 쌍힘 크기로 나눈 오차로 판정한다 (tests/pair_scale.h):
+    eps_pair = sqrt(sum_i |dF_i|^2 / sum_i S_i), S_i = sum_j |F_ij|^2,  한도 1e-6 (작은 상자 image 2e-6).
+  순힘으로 나눈 상대 RMS 는 강결합에서 순힘 상쇄로 커진다 (N 1e5: Gamma 0.1 2.3e-7, Gamma 10 1.56e-6) -- 정보로만 출력.
+  CPU emulation: random 상태는 두 값이 같고 (2.1e-7), BCC 격자 (sum|F|^2/sum S = 0.01) 에서 eps_pair 1.6-2.8e-7
+  (순힘 기준은 2.9e-6). 작은 상자 image 방식은 격자에서 eps_pair 5-9e-7 (L/2 너머 image 쌍의 FP32 오차).
+
+다음: GPU 시험 결과로 (1) 정확성 확인, (2) ws=2 p=8 vs ws=1 p=14 와 leaf 크기를 GPU 시간으로 결정,
+  (3) M4: Ewald 런과 짝을 맞춘 동역학 검증 (에너지 drift, relaxation rate), (4) M5 성능 최적화.
+
+Potential calls and the trajectory (md-sim-53)
+  gpu_fmm_potential (output rows, species_energy masks, legacy_rescale, start-up) runs the FMM in FP64
+  and computes forces as well. Up to md-sim-52 those forces were written into the force array of the
+  integrator, so with pair_precision=mixed the kick after an output step used FP64 forces and the other
+  kicks mixed ones: the trajectory depended on output_interval, a continuation from a stop off the output
+  grid (md-sim-49+) differed from the straight run, and with species_energy=on and 3 or more species the
+  last charge-masked potential (species ns-2 and ns-1 only) left the forces of that sub-system for the
+  next half kick. With 2 species the last mask is the full charge set, so 2-species runs only had the
+  FP64/mixed alternation (harmless, |dF|/F ~ 3e-7). md-sim-53 writes the forces of a potential call to a
+  scratch buffer. Check: tests/test_fmm_force_state.sh (run in make gpu-fmm-chain-test).
+
+Density uniformity with respect to the tree (md-sim-63; tools/analysis/density_uniformity.py)
+  Question (2026-11-14): does the FMM make the density non-uniform -- particles piling up at leaf faces
+  (the near/far split changes there, so the force error jumps), or a bend across the box from the
+  neutralizing background of an OCP (charge, dipole and quadrupole terms in the Ewald convention)?
+  Estimate: if the FMM error acted as an external potential, dn/n ~ (relative error ~3e-7) x Gamma,
+  below any sampling. Not measured until now: M4 (FMM vs Ewald pairs) compared whole-system averages.
+  The tool reads the state files of runs and fits, per run (frames and axes pooled), box-scale modes
+  (cos, sin of 2 pi x/L; parabola a: dn/n = -a at the centre plane, +2a at the faces) and leaf-scale
+  modes for levels 2..6 (cos 2 pi f, cos 4 pi f, density in the outer 1/16 next to a face); errors
+  from the run-to-run scatter (frames are correlated). Synthetic check: an injected leaf modulation
+  2e-3 and a box parabola 3e-3 are found, a uniform sample gives zero within the errors. With
+  N = 1e5 and ~10 frames per run the error of one run is ~1e-3; a group of 16 runs ~2.5e-4.
+  Box-scale bends also show at leaf levels 2-3 (they fold into the coarse leaves).
+
+md-sim-69: M2L of all levels in one launch
+------------------------------------------
+Up to md-sim-68 every level was one k_m2l launch: the interaction-list sum and the parent's L2L
+(fmmg_m2l_finish), so the launches ran one after another. An upper level has few cells (8, 64, 512) and
+cost at least the latency of one block (~2 ms on GH200) while most SMs idled. Fit to the GH200 stage
+timings (job 1275696, 1-4 GPUs): M2L ms = ~7-11 ms + 5.5 us x target cells per GPU. At N 1e6 level 4 on
+4 GPUs that fixed part was more than half of the M2L column (12.1 ms of which ~6.6 fixed); at N 4e4
+(level 3, the research runs) the M2L column is 7.2 of 9.1 ms per force call on one GH200.
+Now: k_m2l_all runs the interaction sums of every level (upper levels first in block order) and stores
+each raw sum in its own coefficient slot of Lc (m >= 0; nothing else reads it); then k_l2l per level
+reads that slot back and calls fmmg_m2l_finish (parent L2L + store) -- the same arithmetic in the same
+order: forces bit-identical to md-sim-68 (checked: tests/emulate_fmm_gpu, every compare() case;
+tests/bench_fmm_phases A/B with gpu_fmm_set_m2l_old(1) on the GPU). Only the L2L stays level by level;
+it is ~1/20 of the work of a level's M2L. Levels > 16 fall back to the old launches.
+4090: one launch vs per level, m2l column: level 2 x1.57, level 3 x1.42 (N 4e4 and 2.6e5),
+level 4 x1.09, levels 5-6 x0.98-0.99 (32768+ leaves: nothing left to hide, the separate L2L pass costs
+~1-2 %). Force call N 40960 level 3 mixed: 7.85 ms (m2l 5.38 -> 3.78 ms). All forces bit-identical.
+md-sim-70: automatic choice -- one launch if the GPU's leaf-level target cells <= 64 x SMs (4090: 8192,
+GH200: 8448), else per level. Bit-identical either way, so it does not tie the results to the GPU count.
+Hooks: gpu_fmm_set_m2l_mode(0 auto | 1 per level | 2 one launch); bench_fmm_phases prints both and the
+automatic choice.

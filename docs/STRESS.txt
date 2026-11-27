@@ -1,0 +1,52 @@
+STRESS TENSOR: stress=on -> <data dir>/stress.csv                               (md-sim-47)
+================================================================================
+Purpose: the full-stress Green-Kubo
+viscosity, to separate eta_kk (kinetic-kinetic, from M20) from eta. It adds the interaction part of the
+pressure tensor.
+
+Input
+  stress=on            needs force_method=ewald or fmm (input error otherwise)
+  ewald_tol, ...       for force_method=fmm: the Ewald context used only for the virial (default tol 1e-6)
+
+Output: one row per output step (output_interval; also the last step), header
+  step,time,Kxx,Kyy,Kzz,Kxy,Kxz,Kyz,Wxx,Wyy,Wzz,Wxy,Wxz,Wyz
+  K_ab = sum_i m_i w_a w_b,  w = v - V_cm  (centre-of-mass velocity of all particles)
+  W_ab = -dU/d(strain_ab)    (= sum over pairs of r_a F_b for a pair potential)
+  P_ab V = K_ab + W_ab
+- Totals, code energy units E_c (the energy column of timeseries.csv; NOT per particle and NOT
+  x temperature_report_scale, unlike species_energy.csv). V = L^3 (box_length in run_info.txt).
+- md-sim-49 note (GH200 GK runs): energy - (trace K/2 + trace W) is a constant per run. It is
+  |P|^2/2M (K is taken in the centre-of-mass frame, the energy column in the lab frame) plus the Ewald
+  truncation error at ewald_tol: U and W are both truncated sums, and their errors differ by an
+  amount that hardly changes with the configuration. CPU, N 1024 OCP: offset 1.2e-2 (6.5e-6 of E)
+  at ewald_tol 1e-6, 9e-6 at 1e-9. It does not touch the fluctuations (GK); use a smaller
+  ewald_tol if the absolute pressure matters.
+- Identity checked every run of tests/test_stress.sh (ewald_tol 1e-9): energy = trace K / 2 + |P|^2 / 2M + trace W
+  (bare Coulomb is homogeneous of degree -1, so trace W = U; pairs inside rmin add c (2r/rmin^2 - 2/rmin)).
+- Continuation (restart.in, node failure, extend_runs) truncates/appends it like the other CSVs.
+
+Virial of the periodic Coulomb system (Ewald, tinfoil, uniform background; include/ewald.h)
+  real space : sum over pairs, r < rc, nearest image:  f(r) r_a r_b   (f = md_ewald_real_factor, soft core in)
+  k space    : sum_{k != 0} E(k) [ delta_ab - 2 k_a k_b (1/k^2 + 1/(4 alpha^2)) ],  E(k) = its energy term
+  background : E_bg delta_ab   (E_bg = -gamma pi Q^2 / (2 V alpha^2) ~ 1/V)
+  self       : 0
+Checks (tests/test_ewald, make test): alpha independence (rc L/2 vs 0.3 L) 5e-12 of U; trace W = U for bare
+Coulomb 1e-12; the soft-core offset of one pair 2e-12; a 90-degree rotation maps W to R W R^T 3e-15; a bcc
+lattice gives W = U/3 delta and no shear 1e-12. GPU == CPU: tests/compare_ewald_gpu (make gpu-ewald-test).
+
+Cost
+- CPU: one more Ewald evaluation per output step.
+- GPU, force_method=ewald: one more FP64 real-space pass + S(k) per output step (about the cost of the
+  energy pass that already runs there).
+- GPU, force_method=fmm: a separate FP64 Ewald (rc = L/2) per output step, O(N^2): at N = 1e5 on GH200 about
+  as much as ~10 FMM steps (estimate). For Green-Kubo at N ~ 1e4 use force_method=ewald, or keep
+  output_interval >= ~20 with FMM. (No FMM virial: the far-field part of a periodic FMM virial needs its own
+  lattice derivative; not worth it while Ewald gives the same tensor.)
+
+Green-Kubo (analysis side, not in the code)
+  Start GK runs from an equilibrium dump (or thermostat >= 50 t_p): after 10 t_p of thermostat from a
+  random start the potential energy keeps falling and T rises by 1-4 % over ~200 t0 (GH200 GK runs).
+  with S_ab = K_ab + W_ab from stress.csv (= P_ab V):
+  eta = 1 / (V T) int_0^inf < S_xy(0) S_xy(t) > dt,   averaged over xy, xz, yz (and the traceless normal
+  combinations), T in code energy units (= m<w_c^2> = T_label; docs/UNITS.txt).
+  eta_kk uses K only, eta_pp W only, the cross terms 2 K W. Sample spacing = output_interval * dt.

@@ -1,0 +1,62 @@
+# Replica of flow_u0.5_T2.3_ewald (fp64) with pair_precision=mixed.
+# Compare: python3 tools/precision_check/compare_runs.py <fp64 ewald timeseries.csv> <this run's timeseries.csv>
+# (compare_runs.py fits up to t=40; the full [0,120] window: see the u05_T23 analysis script)
+# init_file below is the path used by the fp64 run -- adjust if your tree differs.
+# ============================================================
+#  Flow relaxation u = +-0.5 at T = 2.32 (same N, same Gamma setting)
+#  Purpose: compare with u=0.5 at T=1.04 (FlowRelax_C/flow_u0.5_G0.1) at
+#  almost the same x = dU/sqrt(4T) (0.33 vs 0.35). The ratio of the two rates
+#  measures the temperature dependence of the collision rate directly:
+#     nu*T^1.5 equal                          -> no visible lnLambda(T) change
+#     nu*T^1.5*lnL(1)/lnL(T) equal (Landau)   -> rates differ by 1.29x
+#  (effective coupling: Gamma_eff = 0.1/2.32 = 0.043 vs 0.1/1.04 = 0.096)
+#
+#  start: final checkpoint of the u=2 run (step 541001, t=541), which has
+#  relaxed back to a Maxwellian at T(phys)=2.32 with a residual drift
+#  U0_x=+0.0542, U1_x=-0.0616. The drifts below bring the flows to +-0.50.
+#  CHECK init_file: it must point at that run's dump folder.
+#
+#  two-stream: V/v_t = 0.5/sqrt(2.32) = 0.33 << 1.307 -> stable, no collective
+#  phase, so minimum image is fine (Ewald/minimum image differ < 0.5% here).
+#  cost: ~0.30 s/step -> 120000 steps ~ 10 h. Expected rate 0.0051 (nu*T^1.5 law)
+#  or 0.0065 (Landau lnLambda(T)),
+#  dU 1.0 -> ~0.5 by t=120; rate precision ~3%.
+#  usage: ./md_sim_gpu input/flow_relax/flow_u0.5_T2.3.in
+# ============================================================
+backend=gpu
+pair_precision=mixed        # validation of the mixed Ewald real-space kernel
+gpu_block_size=256
+force_method=ewald
+
+run_mode=gamma
+coupling_gamma=0.1
+rmin2=0.0001
+
+dt=0.001
+start_step=0                 # new experiment: time starts at 0
+num_steps=120000             # t = 0 -> 120
+
+run_root=output
+run_name=flow_u0.5_T2.3_ewald_mixed
+
+output_interval=10
+dump_interval=10000          # every t=10
+dump_format=native
+
+init_mode=file
+init_file=output/TestFiles/FlowVel/flow_u2.0_G0.1_cont3_2/dump/state_step0000541001.in
+
+num_species=2
+species0_count=20480
+species0_mass=1.0
+species0_charge=1.0
+species0_drift=0.4458,0,0    # +0.5 - 0.0542 (residual of the u=2 run)
+species1_count=20480
+species1_mass=1.0
+species1_charge=1.0
+species1_drift=-0.4384,0,0   # -0.5 + 0.0616
+
+moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32
+moment_frame=random
+moment_interval=100
+progress_seconds=60

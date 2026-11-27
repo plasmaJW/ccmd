@@ -1,0 +1,52 @@
+균일 자기장 (bfield, bfield_beta) 과 자이로 대칭 모멘트 (bmom)          md-sim-50 (2026-11-13)
+  md-sim-48-hb1/hb2 에서 강자화 플라스마의 충돌 행렬 (m = 0), 평행 열전도도 연구를 위해 만들고 md-sim-50 에 합쳤다.
+==========================================================================
+B = 0 (또는 key 없음) 이면 자기장이 없는 적분기 그대로라 결과가 바이트 단위로 같다 (tests/test_bfield.sh 2).
+
+
+1. 자기장 (bfield, bfield_beta)
+-------------------------------
+  bfield=B          z 방향 균일 자기장. 코드 단위로 Z=1, m=1 입자의 자이로 진동수. 입자 i 는 Omega_i = Z_i B / m_i.
+  bfield_beta=beta  B = beta * omega_p 로 정함. omega_p^2 = 4 pi n gamma Z0^2 / m0 (species 0, n = N/L^3).
+                    gamma mode 에서 omega_p = sqrt(2 pi Gamma) v_T/r_0 (메모 1절 표와 같음).
+  둘 중 하나만. 실행 시 B, Omega, omega_p, beta, Omega dt, lambda_D, r_c, L/lambda_D 를 출력한다.
+
+운동 방정식 dv/dt = F/m + Omega v x e_z. 적분은
+    R(dt/2) . [kick(dt/2) drift(dt) kick(dt/2)] . R(dt/2)
+R(tau) 는 모든 속도를 z 축에 대해 Omega_i tau 만큼 정확히 회전한다 (v_z, |v_perp| 불변).
+  - 힘이 없으면 속도는 해석해와 반올림 수준으로 같고 (자기 모멘트 v_perp^2 정확히 보존),
+    위치 오차는 (Omega dt)^2 수준 (test_bfield.sh 1: Omega dt = 0.002 에서 1e-7).
+  - 회전은 운동에너지를 바꾸지 않으므로 에너지 보존은 B = 0 과 같은 수준 (beta = 30, Omega dt = 0.024 에서
+    health 1e-6, test_bfield.sh 3).
+  - 대칭 분할이라 시간 가역이고 2차 정확도. 이어 돌리기(체크포인트, restart.in)도 한 번에 돌린 것과 바이트 단위로 같다.
+  - GPU: integrate_kernel.cu 의 bfield_rotate_kernel (첫 kick 앞, 둘째 kick 뒤). CPU: bfield.c.
+
+저장 상태 파일의 속도는 정수 시각의 속도 (양쪽 반 회전 사이) 이다.
+
+
+2. 자이로 대칭 모멘트 (bmom=on -> <Data>/bmom.csv)
+--------------------------------------------------
+  step,time,T_par,T_perp,A,M_par,M_perp,Mq,Vx,Vy,Vz,E    (output_interval 마다)
+  w = v - <v> (전체 입자), c = w / v_T, v_T 고정:
+    bmom_vt=값  이 있으면 그 값, 없으면 첫 출력 스텝에서 잰 sqrt(2<w^2>/3). 어느 쪽이든 restart.in 에 적혀
+                이어 돌린 구간도 같은 v_T 를 쓴다.
+  A      = <c_z^2 - c_perp^2/2> = (T_par - T_perp)/(2T)
+  M_par  = <c_z^3 - 3/2 c_z>,  M_perp = <c_z (c_perp^2 - 1)>,  Mq = M_par + M_perp
+  T_par  = m<w_z^2>, T_perp = m<w_perp^2>/2  (보고 규약: gamma mode 면 x2, timeseries.csv 의 T 와 같음)
+  E      = 전체 에너지 (timeseries.csv 의 energy 와 같음)
+한 종류 입자 (질량이 모두 같은 OCP) 에서만 쓴다 (아니면 시작하지 않음).
+
+
+3. 이어 돌리기 (md-sim-49/50)
+-----------------------------
+  bmom 의 v_T 는 restart.in (bmom_vt=) 과 run_info.txt (bmom_vt_used) 에 남는다. 끝난 런을
+  tools/runs/extend_runs.py 로 이으면 그 값을 읽어 같은 v_T 로 계속한다 (test_bfield.sh 5b).
+  B 는 run_info.txt 에 bfield_used 로 남는다. bfield_beta 로 준 런은 이어 돌릴 때 같은 N, L 로 다시 계산되어 같은 B 다.
+
+
+4. 시험
+-------
+  tests/test_bfield.sh (make test 에 CPU, make gpu-chain-test 에 GPU):
+    나선 해석해, B = 0 바이트 동일, 에너지 보존 (beta 30), bmom.csv = 상태 파일에서 계산한 모멘트,
+    나눠 돌리기 바이트 동일, restart.in 의 bmom_vt, run_info 기록, extend_runs 로 이은 bmom.csv = 한 번에 돌린 것,
+    (GPU) beta 30 에서 GPU == CPU.

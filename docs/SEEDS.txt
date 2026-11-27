@@ -1,0 +1,54 @@
+SEED ENSEMBLES FOR THE COULOMB-LOG TEMPERATURE TEST                 (md-sim-23)
+================================================================================
+
+Why: one flow-relaxation run gives lnLambda to about +-0.09 (T=1.04, t<=40) and
++-0.16 (T=2.36, t<=120). The six u=0.5 runs so far (min image / Ewald, fp64 / mixed,
+same starting states) scatter by about that much, which is enough to move the
+exponent q (b_max ~ T^q) between ~0 (spacing) and ~0.4 (close to Debye). Separating
+q=0 from q=1/2 needs ~16 independent seeds per temperature at a matched initial
+x0 = dU/sqrt(4T) = 0.2 (u05_T23_report_v2.pdf, sec. 7).
+
+Steps (from the md-sim directory; FlowInit/ as for the flow_relax inputs)
+1. Starting states (flows removed; T2 = FlowInit velocities scaled to T=2.36):
+     python3 tools/seeds/make_state.py "FlowInit/t=  0.0010_pos.csv" "FlowInit/t=  0.0010_vel.csv" input/seeds/state_T1.in 0
+     python3 tools/seeds/make_state.py "FlowInit/t=  0.0010_pos.csv" "FlowInit/t=  0.0010_vel.csv" input/seeds/state_T2.in 2.36
+2. Equilibrium runs, no drift, dumps every t=10 (Ewald, mixed; ~3.6 h each on an RTX 4090):
+     ./md_sim_gpu input/seeds/eq_T1.in
+     ./md_sim_gpu input/seeds/eq_T2.in        (second GPU: CUDA_VISIBLE_DEVICES=1 ...)
+   Configurations 10 time units apart are independent microstates: trajectories that
+   differ by rounding (fp64 vs mixed) separate by e^~1.3 per unit time (measured).
+3. Seed inputs: one per dump t = 20, 30, ..., 170 (16 seeds), drifts chosen so every
+   seed starts at x0 = 0.2 with zero total momentum:
+     python3 tools/seeds/make_seed_inputs.py output/eq_T1/dump T1
+     python3 tools/seeds/make_seed_inputs.py output/eq_T2/dump T2
+   -> input/seeds/T1/seed_T1_sNN.in, input/seeds/T2/..., and run scripts.
+4. Run (Ewald mixed: T1 seed ~0.9 h (t=40), T2 seed ~2.6 h (t=120)):
+     sh input/seeds/T1/run_seeds_T1.sh            (all 16, ~14 h)
+     CUDA_VISIBLE_DEVICES=1 sh input/seeds/T2/run_seeds_T2.sh 1 8   (first 8, ~21 h)
+   A first stage of 8 seeds per temperature already gives sigma(dlnL) ~0.12.
+5. Analysis:
+     python3 tools/seeds/analyze_seeds.py "T1=output/seed_T1_s*/*Data/timeseries.csv" \
+                                          "T2=output/seed_T2_s*/*Data/timeseries.csv"
+   prints lnLambda per seed, the ensemble mean with the EMPIRICAL error (std/sqrt M,
+   checks the OU noise model), dlnL and q with distances to q = 0, 1/2, -1.
+
+Options of make_seed_inputs.py: x0, run length, dump window, force_method (ewald |
+allpairs), pair_precision (mixed | fp64). Inputs carry "# md_check: new_experiment"
+so tools/check_inputs accepts start_step=0 and drifts relative to the state's flow.
+
+Seed independence (added in md-sim-25, after the first 16+8 seed ensemble)
+--------------------------------------------------------------------------
+The first ensemble (make_seed_inputs.py: seeds = consecutive dumps t = 20, 30, ... of ONE
+equilibrium run) gave lnL rising with seed order (Spearman p = 0.007 at T1, 0.004 at T2;
+T2 seeds 6-8 all relax ~40% faster in their [80,100] window) and an initial interspecies
+heat flux M11x of the same sign in all eight T2 seeds. Velocity moments fluctuate at the
+1/sqrt(N) level and relax on the collision time (1/nu = 60-150), so seeds 10 time units
+apart are NOT independent in those slow variables even though their microstates are.
+Fix: tools/seeds/make_resampled_seeds.py keeps the equilibrium POSITIONS of each dump and
+draws FRESH Maxwellian velocities (whitened: exact zero mean, exact T, no M20), drift
+included. No re-equilibration is needed (canonical distribution factorizes). Use dumps of
+two or more equilibrium runs if available, and --stride >= 20.
+  python3 tools/seeds/make_resampled_seeds.py output/eq_T1/dump T1 --stride 10
+  python3 tools/seeds/make_resampled_seeds.py output/eq_T2/dump T2 --stride 10
+analyze_seeds.py now also prints the trend with seed order, the late/early window ratio
+and the M11 (thermal force) corrected lnL_M11.

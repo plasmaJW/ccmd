@@ -1,0 +1,32 @@
+# ============================================================
+#  Two-temperature relaxation with the Ewald force (CPU)
+#  usage:   ./md_sim input/ewald_relax_example.in
+#  Same setup as the 2025 paper's Fig. 7 (Ta=4, Tb=1, Gamma=1, random start);
+#  switch force_method to allpairs to get the minimum-image run from the
+#  same initial state (same random_seed).
+# ============================================================
+backend=cpu
+force_method=ewald          # allpairs | ewald
+ewald_tol=1e-5              # ~48 ms/step at N=1024 on one CPU core
+
+run_mode=gamma
+coupling_gamma=1.0
+rmin2=0.0001
+dt=0.001
+num_steps=15000
+output_interval=10
+
+init_mode=random
+random_seed=11
+num_species=2
+species0_count=512
+species0_mass=1.0
+species0_charge=1.0
+species0_temperature=4.0
+species1_count=512
+species1_mass=1.0
+species1_charge=1.0
+species1_temperature=1.0
+
+run_name=ewald_relax_example
+moments=M02 M20 M11

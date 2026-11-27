@@ -1,0 +1,66 @@
+md-sim 의 Yukawa (screened Coulomb) 쌍 퍼텐셜                                   md-sim-71, 2026-11-14
+================================================================================
+입력 키: yukawa_kappa = kappa r0 (기본 0 = Coulomb). 시험: tests/test_yukawa.c, tests/test_yukawa_run.sh.
+
+1. 퍼텐셜과 단위
+   U_ij = gamma q_i q_j exp(-kappa r) / r,   F_ij = gamma q_i q_j exp(-kappa r) (1 + kappa r) / r^2 (r 방향).
+   gamma 는 Coulomb 과 같다 (run_mode=gamma 이면 coupling_gamma / 2, docs/UNITS.txt).
+   yukawa_kappa 는 r0 = n^{-1/3} = L / N^{1/3} 단위의 kappa: 코드 안에서 kappa = yukawa_kappa / r0.
+   (run_mode=gamma 의 기본 상자 L = N^{1/3} 이면 r0 = 1 이라 둘이 같다.) 차폐 길이 lambda = 1 / kappa.
+   로그 첫머리에 "Yukawa pair: kappa r0 = ... (r0, kappa, screening length, kappa L/2)" 이 찍힌다.
+   Soft core 는 Coulomb 과 같은 규칙: r < rmin 에서 힘의 크기는 F(rmin) 로 고정, U 는 선형
+     U(r) = U(rmin) + F(rmin) (rmin - r),  F(rmin) = gamma q_i q_j e^{-kappa rmin} (1 + kappa rmin) / rmin^2.
+   kappa -> 0 이면 Coulomb 의 soft core (md_softcore_*) 와 같아진다.
+
+2. 쓸 수 있는 force_method
+   allpairs (최소 영상, rmax2 컷오프, 퍼텐셜은 rmax 에서 shift): exp(-kappa L/2) > 1e-6 이면 경고.
+     최소 영상은 L/2 밖의 쌍과 영상을 버린다. kappa L/2 가 작으면 ewald 를 쓴다.
+   ewald (주기 상자 전체): Salin & Caillol, J. Chem. Phys. 113, 10459 (2000) 의 분해.
+     e^{-kappa r}/r = psi_r + psi_k,
+     psi_r(r) = [e^{kappa r} erfc(a r + h) + e^{-kappa r} erfc(a r - h)] / (2 r),  h = kappa / (2a)
+     k 공간: (4 pi / V) sum_k exp(-(k^2 + kappa^2)/4a^2) / (k^2 + kappa^2) |rho_k|^2 / 2,  k = 0 도 포함.
+     a, rc, kmax 는 Coulomb 과 같은 방식 (ewald_tol) 으로 고른다. Yukawa 의 실공간 항과 k 항이
+     Coulomb 의 해당 항보다 작으므로 Coulomb 오차 추정이 상한이 된다 (로그에 그렇게 찍힘).
+   CPU 와 GPU (fp64, mixed) 모두. GPU allpairs 는 gpu_count > 1 도 됨 (GPU Ewald 는 원래 1 GPU).
+   안 되는 것 (입력 오류로 거부): force_method=fmm, images; stress=on (Yukawa virial 미구현);
+     yukawa_kappa < 0; MPI 여러 rank 의 GPU 런 (원래 fmm 만).
+   FMM 이 안 되는 이유: e^{-kappa r}/r 의 다중극 전개는 구면 Bessel 함수 i_l, k_l 기반 (Helmholtz 형
+     FMM) 이 필요하고 지금의 1/r 용 M2L, 격자 합과 다르다. 필요하면 별도 단계로 한다.
+
+3. 에너지에 들어가는 상수 (timeseries.csv 의 energy, species_energy.csv)  [종합 문서에 옮길 것]
+   전하 합 Q = sum q_i, 부피 V = L^3. 모든 Yukawa 런의 에너지에 균일 중성화 배경을 넣는다:
+     E_bg = -2 pi gamma Q^2 / (kappa^2 V).
+   유도: 배경 전하 밀도 -Q/V 가 같은 Yukawa 쌍으로 상호작용한다고 하면
+     입자-배경  -gamma Q (Q/V) int e^{-kappa r}/r d^3r = -4 pi gamma Q^2 / (kappa^2 V)
+     배경-배경  +2 pi gamma Q^2 / (kappa^2 V)
+     합        -2 pi gamma Q^2 / (kappa^2 V).
+   입자 위치와 무관한 상수라 힘에는 아무 영향이 없다 (궤적은 배경이 있든 없든 같다).
+   1 입자당 (q = 1 한 종): E_bg / N = -2 pi gamma / (kappa r0)^2 = -2 pi gamma / yukawa_kappa^2.
+   kappa -> 0 에서 발산하지만 Ewald 의 k = 0 항 (2 pi / (V kappa^2)) e^{-kappa^2/4a^2} Q^2 gamma 와
+   상쇄되어, 둘의 합 (2 pi gamma Q^2 / (V kappa^2)) expm1(-kappa^2/4a^2) 은 Coulomb Ewald 의 배경항
+   -pi gamma Q^2 / (2 a^2 V) 로 간다 (코드는 이 합을 expm1 으로 한 번에 계산: md_yukawa_k0_background).
+   allpairs 에도 같은 E_bg 를 더한다 (적분은 전 공간, 최소 영상의 잘림과는 별개; kappa L/2 가 크면 차이 무시).
+   Ewald 의 self 항 (q_i^2 당): -gamma [a/sqrt(pi) e^{-h^2} - (kappa/2) erfc(h)]  (kappa -> 0: -gamma a/sqrt(pi)).
+   이 self 항과 k = 0 항은 Ewald 분해의 일부일 뿐 물리적 에너지의 정의를 바꾸지 않는다: Ewald 에너지는
+   "주기 영상 전체에 대한 e^{-kappa r}/r 의 직접 합 (자기 영상 포함, 1/2) + E_bg" 와 같다 (시험 1 에서 1e-9).
+   species_energy.csv: E_bg 는 종별 전하 Q_s 로 쌍선형 분해 (u_st 에 -2 pi gamma Q_s Q_t / (kappa^2 V) (s != t 는 x2)).
+     그래서 e_total N / 2 = energy 가 그대로 성립한다.
+   다른 규약 (배경 없음) 과 비교할 때: energy - E_bg, 즉 energy + 2 pi gamma Q^2 / (kappa^2 V) 를 쓴다.
+   문헌의 Yukawa OCP 에너지는 배경 포함/제외, Madelung 형 상수 처리가 논문마다 다르므로 비교 전에 확인.
+
+4. 시험
+   tests/test_yukawa (make test): Ewald == 주기 영상 직접 합 (kappa 0.5, 1.3, 3; 에너지 / 쌍 부분 1e-9,
+     힘 1e-10), alpha 무관, kappa 1e-5 -> Coulomb Ewald (1e-8), kappa 10 에서 allpairs == Ewald,
+     soft core 연속성과 -dU/dr == F.
+   tests/test_yukawa_run.sh ./md_sim (make test): CPU allpairs, Ewald 200 step |energy_health - 1| < 1e-6,
+     species_energy 합 == energy, restart.in 체인 == 한 번에 돌린 런, 거부 조합 4 개.
+   make gpu-yukawa-test (GPU 1 개; GPU_COUNT=2 를 주면 gpu_count=2 allpairs 도): GPU fp64/mixed allpairs,
+     Ewald 의 60 step 에너지 줄 vs CPU (fp64 1e-9, mixed 1e-6), GPU Ewald mixed 200 step 에너지 보존.
+
+5. 코드 위치
+   include/force_core.h   md_yukawa_factor, md_yukawa_potential, md_yukawa_ewald_real_*, md_yukawa_self,
+                          md_yukawa_k0, md_yukawa_background, md_yukawa_k0_background (CPU, GPU 공용)
+   include/force_mixed.h  FP32 판 (pair_precision=mixed)
+   src/force_cpu.c, src/energy.c, src/ewald.c (ewald_set_kappa), src/force_kernel.cu, src/ewald_gpu.cu
+   kappa = 0 이면 기존 Coulomb 경로가 그대로 쓰인다 (CPU 는 같은 함수, GPU 커널은 템플릿 <0> 으로 Yukawa
+   분기가 컴파일 때 빠짐; 기존 CPU 시험은 그대로 PASS, GPU 는 v31 절차의 기존 GPU 시험으로 확인).

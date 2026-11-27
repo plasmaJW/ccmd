@@ -1,0 +1,84 @@
+CHAINED RUNS: wall-time limits, checkpoint, restart.in             (md-sim-26)
+================================================================================
+
+Batch systems cap a job's wall time (e.g. 24 h). A run longer than that is split into
+segments; md_sim does the bookkeeping itself.
+
+Stopping
+  wall_limit=<seconds | HH:MM:SS>   in the input, or MD_WALL_LIMIT=<seconds> in the
+                                    environment (overrides; a job script can set it)
+  SIGUSR1 or SIGTERM                (e.g. sbatch --signal=USR1@900)
+When either fires, the run stops at the next step (md-sim-49: ANY step; up to md-sim-48 only
+where both the output and the moment cadence fell, i.e. every lcm(output_interval,
+moment_interval) steps -- with independently rounded intervals that was up to ~45 min on
+a GH200 cluster and a job ran past its limit), writes the CSV rows due at that step, a native
+checkpoint
+  <run folder>/dump/state_step<global step>.in      (always, also with dump_interval=0)
+and in <data dir> (= <run folder>/<name>Data):
+  restart.in   the same input with init_mode=file, init_file=<checkpoint>,
+               start_step=<step>, num_steps=<remaining>, continue_run=on,
+               energy_ref=<first segment's E0>, run_root/run_name of this folder;
+               species drift keys removed (the flow is already in the velocities)
+  status       "incomplete <step> <last step>"
+and exits with code 3. A finished run writes status "done" (exit 0); a failure "failed".
+
+Continuing
+  ./md_sim_gpu <data dir>/restart.in
+continue_run=on reuses the run folder (no name_2), appends to timeseries.csv and the
+moment CSVs without repeating the boundary row (md-sim-49: every cadence -- output,
+moments, VACF, g(r), dumps, thermostat -- follows the GLOBAL step, so the rows land on
+the same grid as a straight run wherever the stop fell), keeps run_info.txt (adds a segment line)
+and saves each segment's input as setup_from_step<step>.in. energy_ref keeps
+energy_health continuous. The checkpoint holds x and v exactly (%.17g), and the run is
+deterministic, so the chained CSVs are IDENTICAL to a straight run:
+  sh tests/test_chain.sh                 (CPU, part of make test; md-sim-49 adds a run with
+                                          output/moment intervals 7/11 whose stops fall off
+                                          the lcm grid: OI=7 MI=11 STOP_OFFGRID=1)
+  make gpu-chain-test                    (GPU)
+
+Periodic checkpoints: node failure                                 (md-sim-39)
+  checkpoint_seconds=<seconds | HH:MM:SS>   in the input, or MD_CHECKPOINT_SECONDS=<s> in
+                                            the environment (used when the input has none;
+                                            e.g. 1800 exported by a job script)
+A node that dies (NODE_FAIL, power, kernel panic) sends no signal, so wall_limit never
+fires. With checkpoint_seconds the run writes, every that many seconds of wall time (at
+the next step; md-sim-48 and earlier: the next step on the stop cadence), while it keeps going:
+  <run folder>/dump/state_step<step>.in   the checkpoint (the previous periodic one of
+                                          this process is deleted; dump_interval dumps stay)
+  <data dir>/restart.in                   as above, continuing from that checkpoint
+  <data dir>/status                       "incomplete <step> <last step> (periodic checkpoint; ...)"
+All three and the CSVs are fsync'ed, so they survive the node. If the run then dies,
+its status says "incomplete" and a resubmitted job continues
+from restart.in. The CSVs of the dead run hold rows past the checkpoint; the continuation
+drops them (continue_run: every *.csv in the data dir loses its rows with step > start_step)
+and recomputes them identically. Cost: one checkpoint file (N=40960: ~3 MB) per period.
+  sh tests/test_node_fail.sh           (CPU, part of make test: SIGKILL, then continue ==
+                                        straight run, byte for byte)
+  make gpu-chain-test                  (GPU, same test)
+
+Final state                                                         (md-sim-39)
+A finished run always writes its final state as a checkpoint, also with dump_interval=0
+(up to md-sim-38 a run with dump_interval=0 left none, so it could not be extended).
+
+Batch scripts: a job script can run a list of inputs, one per GPU, resuming each from
+its restart.in (status "incomplete") and skipping finished ones (status "done").
+
+Mixing versions (md-sim-49)
+  A chain started with md-sim-49 may stop off the lcm grid. md-sim-48 and earlier count the
+  output/moment cadence from the segment start, so they must NOT continue such a run (their
+  rows would shift). The other direction is safe: a restart.in written by md-sim-48 or
+  earlier is on the lcm grid, where both versions agree. Keep one binary per package.
+  md-sim-53: with force_method=fmm, backend=gpu, pair_precision=mixed the trajectory differs bitwise
+  from md-sim-52 and earlier (they used FP64 forces after every output step, see docs/FMM.txt
+  "potential calls"); physically the same. Do not mix the two inside one chain if the chain must
+  equal a straight run exactly. fp64 FMM, Ewald, all-pairs and the CPU backend are unchanged.
+  md-sim-57: the new GPU P2M gives the same forces as md-sim-56 bit for bit on the 4090 (sm_89) but
+  differs by ~1e-17 of max|F| on GH200 (sm_90; FMA contraction): there do not continue a <= 56
+  chain with >= 57 if the chain must equal a straight run exactly.
+
+Test hook (md-sim-51)
+  MD_TEST_STOP_EVERY=k in the environment stops the run exactly like a wall_limit stop at every global
+  step that is a multiple of k ("stop requested (test_stop)"). tests/test_chain.sh STOP_EVERY=k and
+  tests/test_vacf.sh STOP_EVERY=k use it (make gpu-chain-test, gpu-fmm-chain-test): with stops at any
+  step, a tiny wall_limit on a GPU spends itself on the start-up and every segment makes one step.
+  Not for production runs.

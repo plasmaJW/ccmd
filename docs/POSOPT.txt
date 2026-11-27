@@ -1,0 +1,121 @@
+md-sim 의 위치 최적화 (posopt)                                     md-sim-72 -- 75 (2026-11-16)
+================================================================================
+Jo, Lee, Ji, Phys. Plasmas 32, 053902 (2025) 의 combined method (velocity scaling + velocity reassignment).
+시험: tests/test_posopt.sh (make test; GPU 는 make gpu-posopt-test). 코드: include/posopt.h, src/posopt.c.
+
+1. 왜
+   무작위 위치(init_mode=random)는 평형 배치가 아니다. 가까운 쌍이 있고 평형 g(r) 의 상관이 없으므로, 시작 직후
+   퍼텐셜에너지가 운동에너지로 바뀌어 온도가 오르고 진동한다 (Gamma 2.5, N 512 시험: 4 t0 안에 T 가 3.2 배).
+   논문은 이것이 흐름 relaxation 시간을 25 % 바꾼다고 보고했다. 위치 최적화는 목표 온도에서의 상관을 가진 위치를
+   만든 뒤 실험을 시작한다. 최적화 단계는 run 의 일부가 아니다: step 을 세지 않고 timeseries.csv 에 쓰지 않으며,
+   step 0 이 최적화가 끝난(release) 상태다.
+
+2. 입력
+   posopt=off | two_temp | one_temp      (기본 off)
+     two_temp : 각 종을 자기 온도 species<k>_temperature 에 붙잡은 채 최적화 (논문의 방법).
+                위치에 "두 온도 상관" 이 남는다. 옛 Fortran 런의 T_a + T_b 비대칭 (delta ~ +-0.16) 이 이 효과다
+                옛 런과 같은 시작 상태가 필요할 때.
+     one_temp : 모든 종을 공통 온도 하나에 붙잡아 최적화한 뒤, release 때 각 종의 온도로 속도만 새로 준다.
+                위치 상관은 한 온도의 평형 상관. 공통 온도는 posopt_temperature (보고 규약), 없으면 종별 온도의
+                개수 가중 평균 (두 종 같은 수이면 T_bar = (T_a + T_b)/2).
+   시간 key 는 모두 종 0 의 플라스마 주기 t_p = 2 pi / omega_p 단위 (gamma 모드: t_p = sqrt(2 pi / Gamma) t0).
+     posopt_scale_min=5      1 단계 최소 길이        (md-sim-72, 73: 20)
+     posopt_scale_max=20     1 단계 최대 길이        (md-sim-72, 73: 200; 넘으면 알리고 2 단계로)
+     posopt_window=3         1 단계 기울기 창        (md-sim-72, 73: 10)
+     posopt_kmax_ratio=20    1 단계 보호: 가장 빠른 입자의 운동에너지 몫이 Maxwell 값의 이 배수를 넘으면 1 단계 끝
+                             (md-sim-74 에서 생김, 기본 50; md-sim-75 에서 20; 0 = 끔)
+     posopt_sample=0.05      1 단계 U 표본 간격
+     posopt_z=2              판정 기준 (표준오차의 배수)
+     posopt_cycle=1          2 단계 재배정 주기
+     posopt_cycles_min=10    2 단계 최소 cycle 수 (판정에 쓰는 마지막 cycle 수이기도 함)
+     posopt_cycles_max=100   2 단계 최대 cycle 수
+                             posopt_cycles_min=posopt_cycles_max=0 이면 2 단계 없이 1 단계 바로 뒤에 release (md-sim-74):
+                             P2r (P2 위치 + 새 Maxwell 속도) 와 같은 준비 (P2: 종별 매 step scaling 으로 만든 두 온도 상태)
+   md-sim-72, 73 의 기본값은 논문 Fig. 10 의 길이 (1 단계 omega_p t ~ 250 = 40 t_p) 를 참고했다. md-sim-74 에서 1 단계를
+   짧게 바꿨다: 시험 (Gamma 2.5, N 81920, 4090) 에서 U 는 세 경우 모두
+   3-4 t_p 안에 거의 포화했고, 1 단계가 길어지면 상태가 나빠졌다 (7 절). 논문과 옛 코드에서도 길이는 자료를 보고 정했다.
+   posopt.csv 를 보고 조정한다 (4 절). P2 와 같은 고정 길이가 필요하면 posopt_scale_min = posopt_scale_max 로 준다.
+   함께 쓸 수 없는 것 (입력 오류): thermostat_steps, continue_run=on, legacy_rescale.
+   species<k>_drift 는 release 뒤에 더한다 (최적화 중에는 종 흐름이 없다).
+
+3. 과정
+   1 단계 (velocity scaling)
+     - 매 step 각 종의 random 속도 (종 평균 기준) 를 배율 sqrt(T_hold / T_now) 로 맞춘다.
+     - U(t) 는 퍼텐셜을 매번 계산하지 않고 에너지 수지로 얻는다. scaling 사이에는 E = K + U 가 보존되고, scaling 이
+       바꾸는 것은 K 뿐이므로 E(t) = E(0) + (scaling 이 넣고 뺀 운동에너지의 합), U(t) = E(t) - K(t).
+       (적분 오차만큼 다르다. 2 단계의 cycle 끝에서는 퍼텐셜을 직접 계산해 posopt.csv 에 쓴다.)
+     - posopt_sample 마다 U 를 기록하고, 마지막 posopt_window 의 U(t) 에 직선을 최소제곱으로 맞춘다.
+       기울기 b 와 그 표준오차 se (잔차로 계산) 에서 |b| < posopt_z se 이고 posopt_scale_min 이 지났으면 끝낸다.
+       표본들은 서로 상관되어 있으므로 실제 오차는 se 보다 크다. 그래서 이 판정은 실제보다 엄격한 쪽이다.
+   2 단계 (velocity reassignment, Andersen 형)
+     - cycle 마다: 각 종의 속도를 hold 온도의 새 Maxwell 표본으로 바꾸고 (whitened: 종 평균 정확히 0, 공분산 정확히
+       T I, 그래서 온도 정확, M20 없음), posopt_cycle 동안 thermostat 없이 진행한다.
+     - cycle 의 상대 온도 변화 d = T_end / T_start - 1 을 모은다. 마지막 posopt_cycles_min 개의 평균이
+       posopt_z 표준오차 안에서 0 이면 끝낸다. 위치가 hold 온도와 맞지 않으면 d 가 한쪽 부호로 치우친다.
+     - 1 단계의 scaling 은 Maxwell 분포에서 벗어난 VDF 를 만든다 (논문 Fig. 8: 두 종의 VDF 가 v ~ 0 근처에서 같아짐).
+       재배정이 그것을 지우고, 그 뒤의 위치 조정을 허용한다.
+   release
+     - 각 종을 자기 온도 species<k>_temperature 의 whitened Maxwell 표본으로 한 번 더 바꾼다.
+     - 이 상태 (drift 없음) 를 dump/posopt_release.in 에 쓴다 (init_mode=file 로 다른 실험에 다시 쓸 수 있음).
+     - species<k>_drift 를 더하고 step 0 에서 run 을 시작한다. energy_health 의 E0 는 이 상태의 에너지다.
+   난수는 random_seed 에서 만든 splitmix64 (플랫폼과 무관, 모든 MPI rank 에서 같음). 최적화는 결정적이다:
+   같은 입력이면 bit 단위로 같은 release 상태 (시험 3).
+
+4. 출력
+   <data>/posopt.csv : stage, t, t_over_tp, U_per_particle, T_total, T_species<k>, slope_U_per_tp, slope_se, dT_over_T,
+                       M02_s<k>, M03_s<k>, M04_s<k> (md-sim-73), Kmax_ratio_s<k>, Skmin_s<k> (md-sim-74)
+     1 단계 줄: posopt_sample 마다. slope 는 1 입자당 U 의 t_p 당 변화 (보고 단위), 창이 찬 뒤부터.
+     2 단계 줄: cycle 끝마다. U 는 직접 계산한 값, dT_over_T 는 그 cycle 의 d.
+     3 단계 줄 (한 줄): release 직후 (재배정 뒤, drift 전). 종별 온도는 목표와 정확히 같다.
+     M0k_s<k>: 종 k 의 m^{0k} = < L_k^{(1/2)}(c^2) > (random 기준, M<l><k>.csv 와 같은 정의). Maxwell 이면 0.
+       P2 준비 (매 step 종별 scaling, 10 t_p) 에서 그 scaling (1 단계와 같은 동작) 이 뜨거운 종의 M02 를 +0.3 -- +1.8 로 키웠다.
+       1 단계 끝의 M02 와 release 줄의 M02 (표본 noise 수준, 종당 N_s 개면 약
+       1.4/sqrt(N_s)) 로 2 단계와 release 가 그 변형을 지우는지 본다.
+     Kmax_ratio_s<k>: 가장 빠른 입자의 random 운동에너지 / 종 random 운동에너지 를 Maxwell 값 (ln N_s + 1)/(1.5 N_s) 로
+       나눈 것. Maxwell 이면 1 근처 (N_s 개 Maxwell 에너지의 최댓값이 대략 (ln N_s + 1) T), 입자 하나가 종 에너지의 절반을
+       가지면 약 1e3 (N_s 40960). posopt_kmax_ratio 판정에 쓴다 (첫 창이 지난 뒤부터; 무작위 시작 직후에는 가까운 쌍에서
+       튀어나온 빠른 입자가 있어서).
+     Skmin_s<k>: 종 구조인자 |sum_{i in s} exp(i k.r_i)|^2 / N_s 를 가장 작은 세 파수 (2 pi / L 의 x, y, z) 에서 평균한 것.
+       전하가 같은 두 종의 평형 혼합물이면 약 1 - c_s (c_s = 종의 개수 비율). 훨씬 크면 두 종이 상자 규모로 갈라진 것 (7 절).
+     U 는 힘 계산 방법의 규약을 따른다 (allpairs 는 배경 없음, Ewald/FMM 은 배경 포함; 매뉴얼 10.7 절). 차이만 본다.
+   화면과 run_info.txt: 각 단계의 길이, U 변화, 마지막 판정 값, 최대에 닿았는지.
+   dump/posopt_release.in : release 상태 (drift 전).
+
+5. 이어 돌리기와 작업 시간
+   - restart.in 은 posopt=off 를 쓴다 (checkpoint 는 최적화 뒤의 상태). 이어 돌린 결과는 한 번에 돌린 결과와 같다.
+   - 최적화 도중에는 이어 돌릴 수 없다. wall_limit 이나 신호가 오면 오류로 끝난다. 긴 최적화는 num_steps=0 인
+     따로 된 작업으로 돌리고, dump/posopt_release.in 에서 실험을 시작한다 (init_mode=file, drift key 로 흐름).
+   - GPU: 1 단계는 매 step 상태를 내려받고 올린다 (scaling 이 host 에서). N 4e4 에서 내려받기·올리기는 힘 계산보다
+     작다 (추정).
+
+6. 두 단계의 효과와 선택 (시험, Gamma 2.5, N 81920, (T_a, T_b) = (1, 0.5), md-sim-73)
+   - 1 단계가 끝난 상태는 P2 (매 step 종별 scaling 10 t_p) 와 같다: 1 단계의 U 가 P2r 의 release U 와 같았다.
+   - 2 단계는 두 온도 상관을 일부 지운다. 2 단계 동안 U 가 0.013-0.020 (1 입자당, T0 단위) 내려가 약 4 t0 안에 평탄해졌고,
+     그만큼 release 뒤 T_a + T_b 의 변화 delta 가 P2 의 65-70 % 가 됐다 (가벼운 쪽이 뜨거운 경우 +0.074 / +0.084 대 +0.117).
+     cycle 을 0.1 t_p 로 줄여 종 온도가 거의 붙잡혀 있어도 그랬다. 매 step scaling 의 정상 상태와 재배정 (Andersen 꼴) 의
+     정상 상태가 위치 상관에서 다르다고 본다 (가설).
+   - 그래서 고르는 기준:
+       옛 런 / P2r 와 같은 시작 상태: posopt_cycles_min=0, posopt_cycles_max=0 (2 단계 없음).
+       scaling 이 만든 속도 분포 변형까지 위치에서 풀어낸 시작: 기본 (2 단계 있음). 두 온도 상관은 P2 보다 약하다.
+       한 온도의 깨끗한 기준: posopt=one_temp.
+   - release 의 재배정은 어느 경우든 속도를 Maxwell 로 바꾸므로, 1 단계의 분포 변형은 속도에는 남지 않는다.
+
+7. 1 단계가 길어질 때 생긴 문제 (md-sim-73 기본값 1 단계 최대 200 t_p 로 생김; md-sim-74 에서 기본 최대 20 t_p, 보호 장치)
+   - flying ice cube (등질량): 1 단계가 82.6 t0 까지 가는 동안 t ~ 30 t0 부터 뜨거운 종의 M02 가 1.1e4 (M04 8.9e11) 가 됐다.
+     입자 하나가 종 운동에너지의 약 절반을 가졌고 나머지 입자의 실제 온도는 약 0.5 였다. 매 step 배율로 온도를 맞추는
+     thermostat 에서 알려진 artifact 와 같은 모양이다. 2 단계가 지웠으므로 release 는 정상이었다.
+     md-sim-74: Kmax_ratio 가 posopt_kmax_ratio (50) 를 넘으면 1 단계를 끝낸다.
+     md-sim-75: 기본값 50 -> 20. 시험: 등질량 Gamma 2.5 C seed 3 의
+       1 단계 20 t0 에서 뜨거운 종의 Kmax_ratio 가 38 까지 올랐고 1 단계 끝 M02 가 +2.66 이었다 (50 에는 닿지 않음).
+       다른 런은 3-8 (M02 <= 0.27), 꼬리만 두꺼운 P2 Gamma 0.5 는 약 5-10 이다. 20 은 그 위로 2 배 여유를 둔 값이다.
+       주의: 1 단계 길이를 고정한 준비 (posopt_scale_min = posopt_scale_max, 예: P2r 와 같은 20 t0) 에서도 이 보호가 먼저
+       1 단계를 끝낼 수 있다. 그러면 화면에 "flying ice cube" 줄이 나오고 고정 길이보다 짧아진다. 길이를 정확히 지켜야 하면
+       posopt_kmax_ratio=0 으로 끄고 posopt.csv 의 Kmax_ratio, M02 열을 본다.
+   - 두 종의 큰 규모 분리 (무거운 쪽이 뜨거움): 1 단계가 166 t0 까지 가는 동안 U 가 계속 내려갔고, release 에서 가장 작은 k 의
+     S_00 이 평형 (0.5) 의 5-18 배였다 (전체 밀도 요동은 0 근처). 2 단계로는 지워지지 않았다. 원인은 모른다. 같은 질량비에서
+     scaling 20 t0 인 P2 / P2r 에는 없었다. md-sim-74: Skmin 열로 감시한다 (자동 판정은 하지 않음). 1 단계 기본 최대 20 t_p.
+
+8. 비용 (예)
+   Gamma 2.5, N 512, all-pairs CPU, 시험 설정 (scale_min 10, window 5, cycles_min 5): 1 단계 11 t_p, 2 단계 5 cycle,
+   합계 12685 step. 연구 설정 (N 4e4, Gamma 0.1, dt 1e-3, md-sim-74 기본값) 은 t_p = 7.9 t0 이라 1 단계 5-20 t_p = 4e4-1.6e5 step,
+   2 단계 10 cycle 이상 = 7.9e4 step 이상. 시험 (Gamma 2.5, N 81920, 4090): 한 런 (준비 + release 뒤 30 t0) 약 15-25 분.

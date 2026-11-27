@@ -1,0 +1,50 @@
+# ============================================================
+#  Flow relaxation, species a/b drift = +0.5 / -0.5 (x only)
+#  usage:   ./md_sim_gpu input/flow_relax/flow_u0.5_ewald.in
+#  Same as flow_u0.5.in (FlowRelax_C, minimum image) but force_method=ewald:
+#  the T=1.04 partner of flow_u0.5_T2.3_ewald, so that both temperatures of
+#  the Coulomb-log comparison use the same force method.
+#  start:   FlowInit dump (N=40960, Gamma=0.1, t=0.0010) + drift below
+# ============================================================
+backend=gpu
+gpu_block_size=256
+force_method=ewald          # tol 1e-6, rc = L/2 (GPU default); pair_precision stays fp64
+
+run_mode=gamma
+coupling_gamma=0.1
+rmin2=0.0001
+# rmax2 not set = minimum image
+
+dt=0.001
+num_steps=40000             # t=40; Ewald fp64 ~0.77 s/step at N=40960 -> ~8.6 h
+
+run_root=output
+run_name=flow_u0.5_G0.1_ewald    # folder: output/flow_u0.5_G0.1_ewald/
+
+output_interval=10          # columns U0_x, U1_x = species flow velocities
+dump_interval=10000
+dump_format=both
+
+# The ORIGINAL FlowInit dump (no flow). The drift is added on load.
+# Do NOT point this at the FlowInit/u0.5 files -- those already contain
+# the drift, and the keys below would add it a second time.
+init_mode=fortran_dump
+fortran_pos_file=FlowInit/t=  0.0010_pos.csv
+fortran_vel_file=FlowInit/t=  0.0010_vel.csv
+start_step=1                # t=0.0010 / dt
+
+num_species=2
+species0_count=20480
+species0_mass=1.0
+species0_charge=1.0
+species0_drift=0.5,0,0
+species1_count=20480
+species1_mass=1.0
+species1_charge=1.0
+species1_drift=-0.5,0,0
+
+# --- higher-order moments (default list = Fortran's M02..M32) ---
+# moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32
+# moment_frame=random       # random (each species about its own flow) | total (Fortran)
+# moment_interval=0         # 0 = same as output_interval
+# progress_seconds=10       # console progress line at most every 10 s

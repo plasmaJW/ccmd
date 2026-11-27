@@ -1,0 +1,60 @@
+md-sim-41 진단 출력 (2026-11-08)
+=====================================================
+md-sim 은 원래 NVE (속도 재스케일 없음) 이고, 위치에너지는 힘과 같은 짝 퍼텐셜 (Gamma/2 / r, 짝마다 한 번, cutoff 에서
+shift) 이다. 구 Fortran 코드 (MD6(1) = 44 개 온도 relaxation 실험의 코드; MD5, MJUFLOW) 와 다른 점:
+  - 구 코드 Potential_PP: 입자별 합 U_part 에 짝마다 두 번 (i, j 양쪽) 더한 뒤 x alpha x 0.5 -> 짝마다 alpha/r.
+    힘은 (acc + acc2) x 0.5 x alpha -> 짝마다 alpha/2 /r^2. 즉 U 가 힘과 맞는 값의 2 배.
+  - 구 코드 drive_MD: 매 step vratio = sqrt((E0 - U)/K) 로 모든 속도를 같은 배율로 조정 (E_Conservation).
+    MD6(1), MD5 는 K = 1 입자당 총 K (get_two_temperature, 질량 포함) -> legacy_rescale=sum 이 MD6(1) 그대로다.
+    MJUFLOW 판은 K = (ma Ka + mb Kb)/(ma + mb) (종별 1 입자당 K 의 질량 가중 평균) 를 쓰고, Temperature.csv 의 Ta, Tb 는
+    <v^2>/3 (질량 없음) 이다.
+새 입력 키 (모두 기본 off):
+  species_energy=on   <data>/species_energy.csv : step, time, k_s (종 s 의 1 입자당 운동에너지), u_st (전체 1 입자당),
+                      u_total, e_total, P_s (종별 총운동량, 코드 단위), legacy_vratio.
+                      에너지 단위는 timeseries 의 T 와 같은 단위 (gamma mode: T0): Maxwell 종이면 k_s = 1.5 T_s,
+                      u/T 가 OCP 문헌의 과잉에너지. u_st 는 전하를 가린 퍼텐셜로 계산 (U_ss = 종 s 만 대전,
+                      U_st = U(s,t) - U_ss - U_tt); Ewald/FMM 의 자기/배경 항까지 쌍선형이라 그대로 나뉜다.
+                      출력 step 마다 퍼텐셜을 3 번 더 계산 (2 종).
+  gr_steps=0,500,-1   이 GLOBAL step 들에서 g_st(r) -> <data>/gr_step<10자리>.dat (r, g_00, g_01, g_11), -1 = 마지막 step.
+  gr_rmax=5 gr_bins=250   r 범위 (r0 단위, L/2 이하), bin 수.
+  thermostat_steps=N thermostat_interval=10
+                      GLOBAL step N 까지 interval 마다 각 종의 열속도 (자기 평균속도 기준) 를 species<k>_temperature 로
+                      맞추고, 그 뒤 NVE. 전환 step 에서 energy_health 기준을 다시 잡는다. (P2, 평형 준비용)
+  legacy_rescale=off|sum|massweighted, legacy_pe_factor=2
+                      구 코드 흉내 (물리 아님, P0 원인 시험용): 매 step 뒤 모든 속도를 sqrt((E0' - f u)/K') 배.
+                      sum = MD5 (K' = 1 입자당 총 K), massweighted = MJUFLOW (K' = (ma ka + mb kb)/(ma + mb)).
+                      GPU 에서는 매 step 내려받기 + 퍼텐셜 + 올리기라 약 2 배 느리다.
+CPU 시험 (N 512/256, Ewald): u00+u01+u11 = u_total (1e-10), e 보존 8e-6, OCP Gamma 2.5: u/T = -3.007 (CP98 -3.023).
+
+md-sim-41 에서 더한 것:
+  - tools/check_inputs/md_check.py 가 새 key 를 안다.
+  - gr_steps: 정수가 아니거나 32 개를 넘으면 입력 오류 (다른 정수 key 와 같은 엄격한 검사).
+  - species_energy.csv 도 주기 checkpoint 때 fsync. 첫 줄이 "step," 이라 노드 장애 뒤 이어갈 때 다른 CSV 처럼 잘린다.
+    g(r) .dat 는 같은 이름으로 다시 쓰인다.
+  - 시험: tests/test_species_energy.sh (make test: CPU Ewald; make gpu-chain-test: GPU Ewald, GPU FMM mixed).
+    u_00 + u_01 + u_11 = u_total (CPU Ewald 3.9e-11, CPU FMM 4.9e-11), g(r) 파일 수.
+
+================================================================================
+평형 VACF (md-sim-42)
+================================================================================
+key (기본 꺼짐; 끄면 계산과 출력이 그대로):
+  vacf_interval=<step>     이 간격으로 속도를 표본으로 잡는다 (0 = 끔). GPU 는 표본 step 에 상태를 내려받는다.
+  vacf_lags=<K>            지연 개수, 1..4096 (기본 200). host ring buffer K x N x 3 double; 2 GB 를 넘으면 오류.
+  vacf_start=<전역 step>   이 step 부터 표본 (thermostat 평형 구간을 뺄 때). >= 0.
+  vacf_frame=species|lab   species (기본): 표본마다 종별 평균속도를 빼고 곱한다 (흐름이 있어도 열적 VACF).
+출력 <data dir>/vacf.csv: lag, tau, count, 종마다 c_s = sum_origins sum_{i in s} w_i(t).w_i(t+tau) / (count N_s), z_s = c_s/c_s(0).
+  합은 %.17g 로 쓰고, checkpoint (주기, 정지) 와 끝에서 tmp + rename + fsync 로 다시 쓴다.
+이어돌리기: continue_run 이면 vacf.csv 의 합과 count 를 읽어 이어 누적한다. ring buffer 는 비운 채 다시 시작하므로
+  restart 를 가로지르는 짝만 빠진다 (평균은 count 로 맞음). 노드 장애 뒤에는 마지막 주기 checkpoint 까지의 합에서
+  이어지므로, 죽은 런이 checkpoint 뒤에 잡은 표본은 함께 버려진다.
+  vacf.csv 의 첫 줄은 "lag," 이라 truncate_csvs_after 의 대상이 아니다 (대상일 필요도 없음).
+  아주 드문 경우: 주기 checkpoint 에서 vacf.csv 를 쓴 뒤 restart.in 을 쓰기 전에 죽으면, 그 사이 구간의 표본이 두 번
+  셈해진다 (두 파일 쓰기 사이의 수 ms).
+비용: 표본마다 K x N x 3 곱셈 (host). N 1e5, K 500 에서 ~0.1 s.
+시험 tests/test_vacf.sh (make test; GPU 는 make gpu-chain-test):
+  1. vacf.csv == 같은 런의 native dump 로 계산한 VACF (상대 6e-16)
+  2. vacf 를 켜고 끈 timeseries.csv 가 bit 단위로 같음
+  3. wall_limit 이어돌리기 == 같은 구간 안의 짝 (count 까지)
+  4. 잘못된 값 거부 (vacf_lags 0/5000, vacf_frame=foo, vacf_interval -1, vacf_start -5)
+  5. (md-sim-42) 주기 checkpoint 뒤 SIGKILL + restart.in 이어돌리기 == checkpoint 를 경계로 한 같은 구간 짝
+  python 은 표준 라이브러리만 쓴다 (md-sim-42 에서 numpy 를 뺐음).

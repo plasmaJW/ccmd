@@ -1,0 +1,127 @@
+md-sim 의 종별 thermostat (준비 단계)                                         md-sim-76, 2026-11-21 (md-sim-77 에 8 절, md-sim-78 에 9 절)
+================================================================================
+목적: 종별 두 온도 상태를 여러 thermostat 으로 만들어 위치 구조와
+relaxation 이 준비 방법에 얼마나 의존하는지 본다. Andersen, Langevin, Nose-Hoover chain 을 한 판에 넣었다.
+코드: include/thermo.h, src/thermo.c (rescale 은 예전대로 src/main.c). 시험: tests/test_thermostat.sh
+(make test; GPU 는 make gpu-thermostat-test).
+
+1. 무엇을 하나
+   모든 thermostat 은 준비 단계에만 쓴다. GLOBAL step g 가 thermostat_steps 이하인 step 뒤에 작동하고, 그 뒤 run 은
+   NVE 다. 전환 step 에서 energy_health 의 기준 에너지를 다시 잡는다 (md-sim-40 과 같음).
+   각 종 s 를 자기 온도 species<s>_temperature 에 붙잡는다.
+
+   thermostat_type=rescale (기본; md-sim-40)
+     thermostat_interval step 마다 각 종의 random 속도 (종 평균 기준) 에 sqrt(T_s / T_now) 를 곱한다.
+     종의 운동에너지를 정확히 고정한다. 요동이 없다 (canonical 이 아님).
+   thermostat_type=andersen
+     매 step 각 입자를 확률 1 - exp(-dt/tau) 로 종 온도의 Maxwell 에서 새로 뽑는다.
+   thermostat_type=langevin
+     매 step 의 O 단계: w <- c w + sqrt(1 - c^2) sqrt(T_s/m) xi, c = exp(-dt/tau).
+     velocity Verlet 한 step 뒤에 O(dt) 를 둔다. 이어 붙이면 OBABO (Bussi-Parrinello) 와 같은 순서다.
+   thermostat_type=nhc
+     종마다 길이 M 의 Nose-Hoover chain (Martyna, Tuckerman, Klein 1996). 열욕 변수의 적분은 Suzuki-Yoshida 4 차
+     (가중치 3 개) 이다. velocity Verlet 한 step 뒤에 NHC(dt) 를 둔다. 이어 붙이면 NHC(dt/2) VV NHC(dt/2) 와 같다.
+     결정적이다 (난수 없음).
+     열욕 질량: Q_1 = g_s T_s (tau/2pi)^2, Q_k = T_s (tau/2pi)^2 (k >= 2). tau 는 열욕 진동의 주기다.
+     g_s 는 자유도 수다: frame=species 이면 3 (N_s - 1), frame=lab 이면 3 N_s 다.
+     확장 보존량: H = K + U + sum_s [ sum_k Q_k v_k^2 / 2 + g_s T_s xi_1 + T_s sum_{k>=2} xi_k ].
+     thermostat.csv 의 E_thermostat 이 [ ] 부분이다 (code 에너지 단위, 전체).
+
+2. 입력
+   thermostat_steps=<GLOBAL step>   이 step 까지 thermostat (0 = 끔, 기본). 모든 종류에 공통.
+   thermostat_type=rescale | andersen | langevin | nhc     (기본 rescale)
+   thermostat_tau=1        결합 시간. 종 0 의 플라스마 주기 t_p 단위 (posopt 의 시간 key 와 같은 규약; gamma 모드에서
+                           t_p = sqrt(2 pi / Gamma) t0). Andersen 은 1/nu, Langevin 은 1/마찰, NHC 는 열욕 주기.
+   thermostat_frame=species | lab   (기본 species)
+     species: 종 평균속도 u_s 를 기준으로 w = v - u_s 에만 작용한다. thermostat 단계는 각 종의 운동량을 정확히 바꾸지
+              않는다 (Andersen, Langevin 은 새로 뽑은 뒤 종 평균을 u_s 로 되돌린다). 종 흐름 (species<k>_drift) 이
+              있어도 그 흐름은 thermostat 이 건드리지 않는다. 두 종 사이의 운동량 교환은 힘으로만 일어난다.
+     lab:     0 을 기준으로 작용한다. 종 흐름도 결합 시간으로 줄어든다. 전체 운동량이 보존되지 않는다.
+   thermostat_nhc_chain=3   NHC 의 길이 M (1..8). M = 1 (단일 NH) 은 ergodic 하지 않을 수 있다.
+   thermostat_interval      rescale 에만 쓰인다.
+   thermostat_nhc_state     restart.in 이 쓴다 (사용자가 줄 일은 없음).
+   함께 쓸 수 없는 것 (입력 오류): posopt (thermostat_steps 와 함께; md-sim-72 부터), legacy_rescale (andersen,
+   langevin, nhc).
+
+3. 난수와 이어 돌리기
+   - Andersen, Langevin 의 난수는 (random_seed, GLOBAL step, 입자 번호, 뽑기 번호) 의 splitmix64 해시로 만든다
+     (counter-based). 그래서 플랫폼, backend, MPI rank 와 무관하게 같고, 이어 돌리기에 난수 상태가 필요 없다.
+   - NHC 의 열욕 변수 (xi, v_xi) 는 restart.in 의 thermostat_nhc_state 에 %.17g 로 실린다 (thermostat 이 켜져 있는
+     동안만). 그래서 이어 돌린 결과가 한 번에 돌린 결과와 bit 단위로 같다 (시험 4).
+   - GPU: thermostat 이 켜진 step 마다 상태를 내려받아 host 에서 적용하고 올린다 (rescale 과 같은 경로). 그래서 CPU 와
+     GPU 가 같은 코드를 쓴다. 비용은 N 8e4 에서 한 step 에 두 번의 4 MB 복사다 (추정 수 ms). 준비 단계에서만 든다.
+
+4. 출력
+   <data>/thermostat.csv (andersen, langevin, nhc 이고 thermostat 이 켜져 있는 동안): step, time, T_species<k> (보고 단위),
+   E_thermostat. output_interval 마다, 그리고 마지막 thermostat step 에 쓴다. NHC 이외에는 E_thermostat = 0.
+   NHC 의 점검: timeseries.csv 의 energy 와 같은 step 의 E_thermostat 을 더한 값이 거의 일정해야 한다.
+
+5. 종 온도의 정의와 1/N_s 효과
+   - 보고 온도 T_s = sum m w^2 / (3 N_s) (보고 단위로 2 배; md-sim-43) 이다. frame=species 에서는 종 평균을 고정하므로
+     자유도가 3 (N_s - 1) 이다. 그래서 평형 평균은 T_target (1 - 1/N_s) 다 (N_s 256 에서 0.996, 40960 에서 0.99998).
+   - Andersen 의 frame=species 는 k 개를 새로 뽑은 뒤 모든 입자를 같은 양만큼 옮겨 종 평균을 되돌린다. 이 되돌림은
+     평균적으로 k (N_s - k) / (N_s^2 (N_s - 1)) 만큼의 몫을 더 뺀다. 그대로 두면 평형 평균이 T (1 - 2/N_s) 가 된다.
+     그래서 새로 뽑는 분산을 T/m (1 + (N_s - k) / (N_s (N_s - 1))) 로 키운다. 그러면 sum m w^2 의 평균이
+     3 (N_s - 1) T 로 유지된다.
+     확인 (N_s 256, 두 종 (m 1, 4), 목표 (1, 1), Gamma 1, tau 0.2 t_p; 기대 0.996):
+       고친 뒤 dt 0.005, 8 seed x 40 t0: 0.995 +- 0.003, 0.994 +- 0.003. dt 0.0025, 6 seed x 40 t0: 1.000, 0.993 (+- 0.003).
+       고치기 전 dt 0.005, 6 seed: 0.987 +- 0.003, 0.992 +- 0.004; dt 0.0025: 0.998, 0.988 (기대 0.992).
+     seed 하나의 평균은 +-2 % 흔들린다 (예: 시험 1 의 seed 7, 종 0 에서 0.972).
+   - Langevin 은 잡음의 종 평균을 빼면 (N_s - 1) 차원 부분공간의 OU 과정이 되어 그대로 정확하다.
+
+6. 두 온도 정상 상태 (중요)
+   두 종에 서로 다른 목표 온도를 주면, 두 종 사이의 에너지 교환 (충돌) 과 thermostat 이 겨루는 정상 상태가 된다.
+   - rescale 과 posopt stage 1 은 매번 종 운동에너지를 정확히 맞추므로 종 온도는 목표와 같다.
+   - NHC 는 적분 제어 (열욕 변수가 오차를 쌓아 둠) 라서 평균 종 온도가 목표에 간다 (시험 2: 1.000, 0.500).
+   - Andersen 과 Langevin 은 비례 제어다. 결합 시간이 종 사이 교환 시간보다 길면 평균 종 온도가 목표에서 서로 쪽으로
+     밀린다. 예: Gamma 1, 질량 1/4, 목표 (1, 0.5), tau 0.5 t_p 에서 (0.95, 0.56) 과 (0.93, 0.54).
+   그래서 thermostat 사이를 비교할 때는 준비가 끝난 순간의 종 온도 (thermostat.csv 의 마지막 줄, timeseries.csv 의
+   그 step) 를 함께 기록해야 한다. 목표 온도로 정확히 시작해야 하면 준비 뒤 종별 Maxwell 재배정 (P2r 꼴) 을 쓴다.
+
+7. 시험 (tests/test_thermostat.sh, CPU; 512 입자, 두 종 (m 1, 4), Gamma 1, all-pairs, dt 0.005, 무작위 시작)
+   1. 같은 목표 (1, 1), tau 0.2 t_p: 세 종류 모두 두 종 평균 온도가 1 에서 4 표준오차 (block 평균) 안. 전체 운동량이
+      그대로. <M02>, <M04> 가 0 에서 4 표준오차 안 (Maxwell 꼴).
+      andersen 0.972 +- 0.008, 0.998 +- 0.009, langevin 0.992, 0.995, nhc 0.994, 1.000 (+- 0.003 - 0.005).
+      시험은 결정적이다 (counter-based 난수). 그래서 같은 binary 는 언제나 같은 값을 낸다.
+   2. nhc, 목표 (1, 0.5): 0.997, 0.500. E + E_thermostat 의 변동 폭 / E 의 변동 폭 = 1.9e-4.
+      (md-sim-78 부터 이 시험은 chain 1 로 한다: 0.997, 0.496, 1.6e-4. 9 절.)
+   3. frame=lab (langevin): 종 흐름 0.97, -0.48 -> 뒤 절반 평균 0.000, -0.008.
+   4. 세 종류 모두 chain (700 step 마다 멈춤, thermostat 은 1000 step 에서 꺼짐) == 한 번에 돌린 런 (timeseries.csv,
+      thermostat.csv 가 bit 단위로 같음). nhc 는 둘째 구간이 restart.in 의 열욕 상태를 읽는다.
+   5. 입력 오류: thermostat_type=foo, tau 0, chain 9, langevin 에 nhc 상태, legacy_rescale 과 함께.
+   GPU (make gpu-thermostat-test): 세 종류의 backend=gpu fp64 런이 같은 입력의 CPU 런과 60 step 동안 상대 1e-9 안.
+
+8. 긴 파장 플라스마 진동 (md-sim-77; docs/PLASMA_OSCILLATION.txt)
+   init_mode=random 은 가장 긴 파장에 평형의 ~1/(k lambda_D)^2 배 퍼텐셜 에너지를 넣는다. 모든 입자의 Z/m 이 같으면
+   (OCP) 그 플라스마 진동은 거의 감쇠하지 않는다. rescale 과 nhc 는 종마다 배율 하나라서 진동을 지우지 못한다.
+   andersen 과 langevin 은 입자마다 작용하므로 집단 전류를 tau 로 줄인다. 평형 성질을 재는 런의 준비에는
+   langevin (또는 andersen) 을 권한다.
+
+9. NHC 와 두 온도 정상 상태 (md-sim-78)
+   계기: 두 온도 준비 시험 (등질량, Gamma 2.5, N 81920, 목표 1 / 0.5),
+   nhc chain 3, tau 1 t_p 준비에서 다음이 보였다.
+     - 종 온도가 목표에 가지 못했다 (0.951, 0.569).
+     - E_thermostat 이 계속 줄었다 (-7158). E 는 거의 그대로였다. 그래서 확장 에너지가 6400 만큼 보존되지 않았다.
+   원인 (tests/nhc_ness.c 로 확인):
+     - 두 온도 정상 상태에서는 두 종 사이로 열이 계속 흐른다. 그 열을 대려면 각 종의 첫 열욕 속도 v_xi1 이 0 이 아닌 값에
+       머물러야 한다 (뜨거운 종은 음, 차가운 종은 양).
+     - chain 의 둘째 변수의 힘은 G_2 = (Q_1 v_xi1^2 - T) / Q_2 다. Q_1 / Q_2 = g_s (자유도 수, 1e5 크기) 이므로
+       v_xi1 이 작아도 G_2 > 0 이 계속된다. 그래서 v_xi2, v_xi3 이 끝없이 자란다.
+     - 자란 v_xi2 는 exp(-v_xi2 dt/4) 로 v_xi1 을 눌러 0 쪽으로 끌어당긴다. 그러면 열을 댈 수 없어서 두 종 온도가
+       서로 쪽으로 밀린다.
+     - v_xi 가 커지면 (N_s 40960 에서 1e3) 한 step 의 dt v_xi 가 커져 적분이 부정확해진다. 그래서 확장 에너지가 보존되지
+       않는다. N_s 256 에서는 v_xi 가 덜 자라서 보존은 되지만, 온도는 역시 밀린다.
+     - 연속 방정식에서는 확장 에너지가 정상 상태에서도 보존된다. 깨지는 것은 적분 정확도다.
+   모형 시험 (tests/nhc_ness.c; 두 종 사이 열교환을 dK_hot/dt = -rate (K_hot - K_cold)/2, rate 2 로 둔 모형, 목표 0.5 / 0.25,
+   dt 0.002, tau 1.585, 7927 step):
+     chain 1, N_s 40960: T/T_target 0.977, 0.975 (마지막 step; 적분 제어의 진동 위상), 확장 에너지 상대 drift 1.4e-10
+     chain 3, N_s 256:   0.947, 1.092, drift 3.6e-8, max |v_xi| 22
+     chain 3, N_s 40960: 0.936, 1.189, drift -0.28, max |v_xi| 1.0e3   (v8 C N1 의 0.951, 1.138 과 같은 꼴)
+   그래서:
+     - 두 종 목표 온도가 다르면 thermostat_nhc_chain=1 (종마다 단일 Nose-Hoover) 을 쓴다. 단일 NH 는 v_xi1 이 정상값에
+       머물 수 있다. 적분 제어라 목표 온도에 간다.
+     - md-sim-78 은 chain >= 2 이고 종 온도가 다르면 시작에 Warning 을 낸다 (md_check.py 도). 기본값은 3 그대로다.
+     - 같은 온도 (평형) 에서는 chain 3 을 쓴다. 시험 1 (N_s 256, tau 0.2 t_p, 목표 1, 1) 에서 chain 1 은 <M02> 가
+       -0.043 +- 0.007, +0.038 (두 종) 로 Maxwell 에서 벗어났다. chain 3 은 -0.009, -0.005 였다. 원인은 확인하지 않았다.
+   참고: NHC 는 chain 길이와 무관하게 종마다 배율 하나를 곱한다. 그래서 두 온도 준비에서 rescale 과 같은 분포 변형
+   (M02 > 0) 을 만든다 (v8: C 에서 +0.18 - +0.26). Maxwell 꼴이 필요하면 andersen 이나 langevin 을 쓴다.

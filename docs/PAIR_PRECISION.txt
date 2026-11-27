@@ -1,0 +1,90 @@
+PAIR PRECISION: fp64 vs mixed                                  (md-sim-23)
+=========================================================================
+
+Why
+---
+RTX 4090: FP64 ~1.3 TFLOPS, FP32 ~83 TFLOPS (1/64). The all-pairs kernel
+was FP64-bound: per pair, the minimum image used three FP64 divisions
+(d/L inside round), plus an FP64 sqrt and a division for the force. On
+an H100/GH200 FP64 is 1/2 of FP32, so there the gain is expected to be small
+and fp64 stays the default.
+
+What `pair_precision=mixed` does (include/force_mixed.h)
+-------------------------------------------------------
+1. Positions stay FP64 on the device; integration is unchanged.
+2. Before each force call: X = frac(x/L) * 2^64 as an unsigned 64-bit integer
+   (kernel fix_kernel, O(N)).
+3. Pair displacement = (int64)(X_i - X_j). Two's-complement wrap-around IS the
+   minimum image, and the result is exact (no rounding).
+4. That exact displacement is rounded to FP32 (relative error 6e-8 for any r,
+   also for a close pair across the periodic boundary).
+5. r^2, 1/r (rsqrtf + one Newton step), the soft-core factor and products in
+   FP32. Partial sums over one tile (gpu_block_size partners) in FP32, each
+   tile sum added to an FP64 accumulator.
+6. F_ij = -F_ji exactly per pair (integer displacement exactly antisymmetric).
+
+Why not simply FP32 coordinates: positions are stored unwrapped (|x| reaches
+hundreds in long runs) and even wrapped ones at L = 34 have FP32 resolution
+2e-6, i.e. 1e-4 relative error for a pair at r = 0.02 -- it would distort the
+close collisions this code exists to resolve. Measured below ("fp32 raw").
+
+Applies to: all-pairs (minimum image, optional rmax) and the Ewald real-space
+kernel. Not to force_method=images (falls back to fp64 with a note), not to the
+CPU backend, not to the potential/energy diagnostics (always FP64), not to
+the Ewald k-space part (FP64, cheap with rc = L/2).
+
+Accuracy (CPU emulation of the exact arithmetic, tests/emulate_mixed.c,
+N = 40960, Gamma = 0.1, all particles, reference = fp64):
+
+  dump                         variant     rel RMS err   max rel err   |sum F|/N
+  T=2.36 u=0.5, step 120000    mixed       3.0e-7        1.7e-5        1.1e-9
+                               mixed32     4.0e-7        1.5e-5        1.1e-9
+                               fp32 raw    1.5e-3        2.1e-2
+  u=2 (FlowRelax_C), step 40000 mixed      3.6e-7        1.2e-5        3.1e-9
+                               mixed32     7.9e-7        3.4e-4        6.9e-9
+                               fp32 raw    4.7e-4        4.1e-3
+  u=2 Ewald run, step 60000    mixed       3.0e-7        1.0e-5        9.2e-10
+                               mixed32     3.2e-7        9.3e-6        9.1e-10
+                               fp32 raw    3.5e-4        1.7e-2
+  (fp64: |sum F|/N ~ 3e-17. "max rel" occurs for particles whose net force
+   nearly cancels; particles with a neighbour closer than 0.05 have the same
+   ~3e-7 RMS error as the rest.)
+
+Target in the FMM plan: relative RMS 1e-6 -> mixed meets it. The momentum
+error |sum F|/N ~ 1e-9 per step is a random walk, negligible against the
+species drag (~1e-2 per particle).
+
+How to validate on your GPU
+---------------------------
+1. Speed and force error, one configuration:
+     make bench-precision ARCH=sm_89                      (random N = 40960)
+     make bench-precision ARCH=sm_89 B="<state.in> 5 1"   (a production dump)
+     ./tests/bench_precision 163840 3 0                   (larger N, no Ewald)
+   Variants: fp64 (production), fp64-nodiv (minimum image without the
+   divisions -- shows how much of the cost was the divisions alone), mixed
+   (production), mixed32 (32-bit fixed point), and Ewald fp64 / mixed.
+2. Dynamics: run input/precision_check/flow_u0.5_mixed.in (the FlowRelax_C
+   u=0.5 run with pair_precision=mixed) and compare with the fp64 run:
+     python3 tools/precision_check/compare_runs.py \
+        <FlowRelax_C/flow_u0.5_G0.1Data/timeseries.csv> \
+        output/flow_u0.5_G0.1_mixed/<data dir>/timeseries.csv
+   Pass: rates on [0,20], [20,40], [0,40] agree within ~2 sigma; energy-health
+   drift comparable to fp64 (fp64 run: max|h-1| = 1.0e-6, drift +2.4e-8 per
+   unit time); heating T(end)-T(0) the same within noise.
+Only after both: use mixed for research runs on GeForce cards.
+
+Measured on RTX 4090 (2026-10-17/18, N = 40960, Gamma = 0.1, from run logs/dump times)
+-------------------------------------------------------------------------------------
+  all-pairs (min image)  fp64 ~305 ms/step   mixed  39.4 ms/step   x7.7
+  Ewald (rc=L/2, 1e-6)   fp64  754 ms/step   mixed  77.2 ms/step   x9.8
+Dynamics, same initial state (u=0.5 flow relaxation):
+  - the mixed and fp64 trajectories agree to 2e-7 (in units of the thermal noise of dU)
+    at t=2 and decorrelate chaotically by t~15-20 (e-folding ~0.8 time units);
+  - rate over [0,5], where the two trajectories are still the same: relative
+    difference 7e-7 (all-pairs, T=1.04) and 8e-6 (Ewald, T=2.36) -> no systematic
+    change of the friction at the 1e-5 level;
+  - full windows: all-pairs [0,40] 0.01704 vs 0.01637 (-1.0 sigma), Ewald [0,120]
+    0.00665 vs 0.00618 (independent-noise sigma ~0.00026 each) -- realisation noise;
+  - energy health: mixed max|h-1| = 3.0e-7 (fp64 1.0e-6) and 3.1e-6 (fp64 4.4e-6),
+    drift per unit time smaller than fp64 in both.
+Verdict: mixed is validated for research runs on GeForce GPUs.

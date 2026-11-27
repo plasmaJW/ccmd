@@ -1,0 +1,192 @@
+md-sim <-> 구 Fortran 코드(MD5) 상태 파일 교환 시 주의사항
+====================================================================
+
+이 문서는 구 Fortran 코드(DumpWrite)가 쓴 위치/속도 파일을 md-sim에서
+읽을 때, 그리고 반대로 md-sim 상태를 Fortran 형식으로 쓸 때 알아야 할
+것들을 정리한 것이다. 아래 수치는 모두 실제로 측정한 값이다.
+
+
+0. 요약 체크리스트
+------------------
+  [ ] 속도는 변환 없이 그대로 쓴다. (1절)
+  [ ] Fortran 입력 Ta0/Tb0 = 원하는 정규화 온도의 "절반". (2-1)
+  [ ] Fortran 출력 온도(Temperature.csv)는 x2 해야 md-sim과 비교된다. (2-2)
+  [ ] Fortran 온도는 평균속도를 빼지 않는다. md-sim은 뺀다. (2-3)
+  [ ] species 순서/개수, 질량, 전하, alpha는 덤프에 없다. 입력에서 맞춘다. (3절)
+  [ ] 로딩 직후 출력되는 "T as the Fortran code printed it" 값을
+      같은 시각의 Temperature.csv 값과 대조한다. 이게 유일한 검증 수단이다. (3절)
+  [ ] 비교 실행 시 Fortran의 E_Conservation(velocity rescaling)은 끈다. (5-a)
+  [ ] 두 코드를 같은 계산으로 만들려면 rmax <= 0.5 L. (5-b)
+
+
+1. 속도는 그대로 쓴다
+---------------------
+두 코드는 같은 정규화 운동방정식을 적분한다.
+
+    dv_i/dt = (Gamma/2) * Z_i Z_j / (m_i r^2)       (Fortran: acc*0.5*alpha)
+
+길이 단위 r0 (박스 L = N^(1/3)), 속도 단위 v_T = sqrt(2 T0/m0),
+시간 단위 t0 = r0/v_T 가 같으므로, 덤프의 위치와 속도는 단위 변환 없이
+그대로 md-sim 상태가 된다. Fortran의 alpha가 md-sim의 coupling_gamma다.
+
+
+2. 온도 convention 함정 (가장 중요)
+-----------------------------------
+속도는 같은데 "온도라는 숫자"의 의미가 두 코드에서 다르다.
+
+2-1. Fortran 입력 Ta0, Tb0는 정규화 온도의 절반이다.
+     vel_dist()는 성분별 표준편차를 sigma = sqrt(Ta0/ma)로 샘플링한다.
+     v_T = sqrt(2 T0/m0) 단위에서 정규화 온도 T^가 요구하는 폭은
+     sigma^2 = T^/(2 m^) 이므로
+
+         Ta0 = T^_a / 2
+
+     예) 논문 설정 T^_a = 4, T^_b = 1  ->  Fortran 입력 Ta0 = 2.0, Tb0 = 0.5
+
+2-2. Fortran 출력 온도도 절반이다.
+     drive_MD.cuf: Ta = (2/3) * <(1/2) m v^2>  = 내부값 = T^/2.
+     md-sim은 gamma mode에서 출력에 x2를 해서(temperature_report_scale)
+     입력과 같은 convention으로 보여준다. 따라서
+
+         md-sim 출력 T  ~=  2 x (Fortran Temperature.csv의 Ta, Tb)
+
+2-3. Fortran 온도는 평균속도(드리프트)를 빼지 않는다.
+     Fortran: Ta = (2/3) * (1/2) m <v^2>           (드리프트 포함)
+     md-sim : T  = m <(v - <v>_species)^2> / 3      (종별 peculiar 온도)
+     차이는 종의 드리프트 운동에너지 m|u|^2/3 이다. 정지한 계에서는 작지만
+     flow velocity relaxation처럼 종이 드리프트를 갖는 실행에서는
+     두 숫자가 체계적으로 다르다. 이 차이를 오차로 읽으면 안 된다.
+
+2-4. 검증 (setup.in 실행, N=2048, t=0.001 덤프)
+     덤프에서 Fortran 방식으로 재계산 : Ta=1.978674  Tb=0.512116
+     Fortran Temperature.csv 첫 줄    : Ta=1.9786732 Tb=0.5121158   (float 정밀도 일치)
+     md-sim 출력                       : Ta=3.956232  Tb=1.023519
+       -> 2 x 1.978674 = 3.957348 과의 차이 0.0011 이 2-3의 드리프트 항이다.
+
+
+3. 덤프에 없는 정보 -> 입력 파일에서 줘야 한다
+---------------------------------------------
+DumpWrite는 "id, x, y, z"와 "id, vx, vy, vz"만 쓴다.
+
+  - species 순서와 개수: Fortran은 앞의 Na개를 a, 나머지 Nb개를 b로 둔다
+    (drive_MD.cuf 178-186행). md-sim은 species0_count, species1_count
+    순서대로 배정한다. 반드시 Fortran 실행의 Na, Nb와 같은 순서/값으로 준다.
+
+    ** 총 개수가 맞고 나누는 지점만 틀린 경우(예: 1024+1024를 1500+548로)는
+       파일만으로는 검출할 수 없다. ** 로딩 시 출력되는
+       "T as the Fortran code printed it" 값이 같은 시각의 Temperature.csv와
+       맞는지 반드시 대조할 것. (1500+548로 넣으면 1.5199/0.4940이 나와서
+       1.9787/0.5121과 바로 구별된다.)
+
+  - 질량, 전하: species<k>_mass = ma/mb, species<k>_charge = Za/Zb.
+  - Gamma: coupling_gamma = alpha (run_mode=gamma).
+  - Ta0, Tb0: 무시된다 (속도가 파일에 있으므로). 입력에 있어도 상관없다.
+  - 박스: N^(1/3). Fortran Lhat = N0**(1/3) 과 같다 (nfactor는 Fortran에서도
+    주석 처리되어 쓰이지 않음).
+  - 시각: 파일명의 t (예: "t=  0.0010") -> start_step = t/dt (예: 1).
+    출력의 step/time 열이 Fortran 시각에 이어서 기록된다.
+
+  자동으로 검사되는 것 (어기면 오류로 멈춤):
+  - 두 파일의 줄 수 = species 개수 합      (부족/초과 둘 다)
+  - id가 1..N 순서
+  - 모든 위치가 [0, L] 안. Fortran은 위치를 [0, N^(1/3))로 유지하므로,
+    N이 틀리면 좌표 범위가 박스와 맞지 않아 여기서 걸린다.
+
+
+4. 정밀도
+---------
+Fortran 코드는 단정밀도(real, 4바이트)다. DumpWrite가 ES25.10으로 10자리를
+쓰지만 유효숫자는 약 7자리다. 로드한 상태는 Fortran 상태와 float 정밀도까지만
+같고, md-sim은 이후 배정밀도로 적분한다. N체계는 카오스이므로 같은 덤프에서
+출발해도 두 코드의 개별 입자 궤적은 지수적으로 갈라진다. 두 코드 비교는
+온도 곡선, 완화율 같은 통계량으로 해야 한다.
+
+
+5. 같은 상태에서 출발해도 남는 물리적 차이
+-----------------------------------------
+5-a. E_Conservation (drive_MD.cuf 389-391행)
+     매 스텝 v *= sqrt((E0-U)/K). 켜져 있으면 온도가 U에 종속되어 자유
+     동역학을 반영하지 못한다. setup.in 비교에서 평균온도 상승이 2.3배
+     달랐던 원인이었다. 비교 실행에서는 끈다. 위치 최적화가 끝난 상태에서는
+     U가 안정적이라 vratio ~ 1 이어서 영향이 거의 없다(확인됨).
+     md-sim은 이 값을 적용하지 않고 energy_health 열로 기록만 한다.
+
+5-b. 주기 이미지 처리
+     Fortran: 명시적 image 합 (rmax = 1.5 L 이면 축당 -2..2 셸)
+     md-sim : 최소 이미지 + rmax 컷오프
+     rmax <= 0.5 L 에서만 두 계산이 같다 (N=600에서 최대 상대 힘 차이:
+     0.3L/0.4L/0.5L 에서 정확히 0, 0.8L 에서 1.1e-2).
+     -> rmax = 1.5 L 로 위치 최적화된 배치는 "그 해밀토니안"의 저에너지
+        상태다. md-sim의 최소 이미지 힘에서는 그 근처일 뿐 최소점이 아니므로,
+        로딩 직후 약간의 가열이 남을 수 있다. 확인 방법: 시작 직후 온도 열이
+        평탄한지, energy_health가 1에 머무는지 본다. Gamma가 작을수록
+        (예: alpha=0.01) 퍼텐셜 에너지 비중이 작아 영향도 작을 것으로
+        예상되지만, 실측으로 확인할 것.
+
+5-c. Accel_PP_Self 페어링 (Fcalc2.cuf 307행)
+     루프 종료 후 j = blockDim/2 이므로 CyclicIdx(tidx+j+1)은 오프셋 65가
+     된다. 블록 내 오프셋 64 쌍이 빠지고 65 쌍이 두 번 계산된다.
+     전체 쌍의 ~0.1% 수준.
+
+5-d. 퍼텐셜 컷오프 관례는 같다
+     둘 다 V - V(rmax) (Fortran: 1/r - 1/rmax). 같은 rmax, 같은 이미지
+     처리라면 에너지 절대값을 비교할 수 있다. 관례가 다르면 절대값은
+     67~137% 달라지므로 비교 불가 (N=2048, Gamma=1, rmax=0.4L 측정).
+
+
+6. md-sim -> Fortran 방향
+-------------------------
+    dump_interval=1000
+    dump_dir=output/dumps
+    dump_format=fortran        # 또는 both
+
+파일명과 형식이 DumpWrite와 같다 ("t=%8.4f_pos.csv", "id,ES25.10 x3").
+Fortran 덤프를 읽어 다시 쓰면 원본과 바이트 단위로 같은 파일이 나온다(검증).
+위치는 [0, L)로 wrap해서 쓴다. md-sim은 좌표를 wrap하지 않지만 Fortran의
+명시적 image 루프는 wrap된 좌표를 가정하기 때문이다.
+Fortran이 읽을 때는 float로 읽으므로 배정밀도가 사라지고, species 순서와
+질량/전하는 para.in의 Na/Nb/ma/mb/Za/Zb에서 다시 맞춰야 한다.
+
+
+7. md-sim 체크포인트 / 재시작 (native 형식)
+------------------------------------------
+    dump_interval=10000
+    dump_dir=output/dumps
+    dump_format=native
+
+  - output/dumps/state_step0000010000.in 처럼 저장. %.17g 이라 배정밀도
+    그대로 저장되고, 질량/전하/species도 입자별로 들어 있다.
+  - 첫 상태(새 실행일 때)와 마지막 상태는 항상 저장된다.
+  - 재시작:  init_mode=file
+             init_file=output/dumps/state_step0000010000.in
+             start_step=10000
+    실행 중 화면에 재시작 키가 그대로 출력된다.
+  - 검증: 200 스텝 연속 실행 vs 100 스텝 + 재시작 100 스텝 -> 100~200 스텝의
+    모든 출력 열이 출력 자릿수까지 동일.
+  - 단, energy_health는 재시작 시점의 에너지를 기준으로 다시 잰다. 실행 전체의
+    에너지 drift를 보려면 각 구간의 energy 열을 이어서 보면 된다.
+  - gamma mode에서 박스는 파일의 실제 입자 수로 정해진다. 입력의 species
+    개수가 없거나 달라도 박스가 틀어지지 않는다 (이번에 고친 부분).
+
+
+8. Fortran 덤프 로딩 입력 예
+----------------------------
+    run_mode=gamma
+    coupling_gamma=1.0                  # = alpha
+    dt=0.001                            # = dt0
+    rmin2=0.0001                        # = rmin^2
+    rmax2=25.80318                      # (0.4 L)^2, L = 2048^(1/3)
+    init_mode=fortran_dump
+    fortran_pos_file=input/fortran_example/t=  0.0010_pos.csv
+    fortran_vel_file=input/fortran_example/t=  0.0010_vel.csv
+    num_species=2
+    species0_count=1024                 # = Na   (순서 중요)
+    species0_mass=1.0                   # = ma
+    species0_charge=1.0                 # = Za
+    species1_count=1024                 # = Nb
+    species1_mass=1.0                   # = mb
+    species1_charge=1.0                 # = Zb
+    start_step=1                        # = t / dt
+
+  파일 경로에 공백이 있어도 된다 ('=' 뒤의 줄 전체를 경로로 읽는다).
+  전체 예: input/params_fortran_import.in

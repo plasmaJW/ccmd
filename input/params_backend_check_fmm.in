@@ -1,0 +1,36 @@
+# Used by `make gpu-main-test` (third run) and tests/test_fmm_md.sh: the same FMM run on cpu and gpu.
+# Small and short on purpose -- per-particle trajectories of the two
+# backends separate exponentially from roundoff (chaos), so the comparison
+# is only meaningful over a short window. 200 steps at dt=0.001 keeps the
+# separation far below the comparison tolerance.
+
+run_mode=gamma
+coupling_gamma=1.0
+num_steps=200
+dt=0.001
+rmin2=0.0001
+output_interval=20
+
+init_mode=random
+random_seed=777
+
+num_species=2
+species0_count=512
+species0_mass=1.0
+species0_charge=1.0
+species0_temperature=4.0
+species1_count=512
+species1_mass=1.0
+species1_charge=1.0
+species1_temperature=1.0
+
+# backend and output_file are overridden by tests/compare_backends.sh
+force_method=fmm
+fmm_p=8
+fmm_ws=2
+fmm_level_select=leaf     # same leaf-level rule as the CPU backend, so cpu and gpu use the same tree
+backend=cpu
+output_file=output/backend_cpu.csv
+
+# tests read fixed output paths, so no per-run folder
+run_dir=off

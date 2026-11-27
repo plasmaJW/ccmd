@@ -1,0 +1,45 @@
+# ============================================================
+#  Continue the u=+-2 flow relaxation run from t=40 to t=300
+#  usage:   ./md_sim_gpu input/flow_relax/flow_u2.0_cont.in
+#  start:   the final native checkpoint of output/flow_u2.0_G0.1 (step 40001)
+#           -> exact continuation of the same trajectory (same physics code;
+#              md-sim-16 only adds the moment files and progress line)
+# ============================================================
+backend=gpu
+gpu_block_size=256
+
+run_mode=gamma
+coupling_gamma=0.1
+rmin2=0.0001
+
+dt=0.001
+start_step=40001            # = step of the checkpoint: step/time columns continue
+num_steps=260000            # -> step 300001, t = 300.001  (~0.3 s/step: ~22 h)
+                            #    t = 200 only: num_steps=160000 (~13 h)
+
+run_root=output
+run_name=flow_u2.0_G0.1_cont
+
+output_interval=10
+dump_interval=5000          # every t=5 (a native+fortran dump at N=40960 is ~14 MB)
+dump_format=both
+
+init_mode=file
+init_file=output/flow_u2.0_G0.1/dump/state_step0000040001.in
+
+# species come from the checkpoint (species id per particle); these lines only
+# name the groups. NO species<k>_drift here: the flow is already in the
+# velocities, a drift key would add it a second time.
+num_species=2
+species0_count=20480
+species0_mass=1.0
+species0_charge=1.0
+species1_count=20480
+species1_mass=1.0
+species1_charge=1.0
+
+# per-species higher-order moments (md-sim-16)
+moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32
+moment_frame=random         # each species about its own flow: non-Maxwellian part directly
+moment_interval=100         # every t=0.1
+progress_seconds=60

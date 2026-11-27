@@ -1,0 +1,40 @@
+# ============================================================
+#  Equilibrium run that supplies independent seed states, T = 1.04 (FlowInit as is, flows removed)
+#  1) python3 tools/seeds/make_state.py "FlowInit/t=  0.0010_pos.csv" "FlowInit/t=  0.0010_vel.csv" input/seeds/state_T1.in 0
+#  2) ./md_sim_gpu input/seeds/eq_T1.in
+#  3) python3 tools/seeds/make_seed_inputs.py output/eq_T1/dump T1 ...   (see docs/SEEDS.txt)
+#  No drift. Dumps every t=10; the seeds use t = 20, 30, ..., 170 (16 states).
+# ============================================================
+backend=gpu
+gpu_block_size=256
+force_method=ewald
+pair_precision=mixed        # validated: docs/PAIR_PRECISION.txt, u05_T23 analysis
+
+run_mode=gamma
+coupling_gamma=0.1
+rmin2=0.0001
+
+dt=0.001
+start_step=0
+num_steps=170000            # t = 170; Ewald mixed ~77 ms/step -> ~3.6 h
+
+run_root=output
+run_name=eq_T1
+
+output_interval=100
+dump_interval=10000         # every t = 10
+dump_format=native
+moments=M02 M20 M11
+moment_interval=1000
+progress_seconds=60
+
+init_mode=file
+init_file=input/seeds/state_T1.in
+
+num_species=2
+species0_count=20480
+species0_mass=1.0
+species0_charge=1.0
+species1_count=20480
+species1_mass=1.0
+species1_charge=1.0

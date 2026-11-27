@@ -1,0 +1,27 @@
+# Two-species gamma-mode example: light hot species + heavy cold species,
+# both positively charged. Watch the two T_species columns converge.
+
+num_steps=10000
+dt=0.002
+rmin2=0.01
+output_interval=250
+output_file=output/two_species.csv
+
+init_mode=random
+random_seed=999
+
+run_mode=gamma
+coupling_gamma=1.0
+
+# mass/temperature are RATIOS in gamma mode; charge is the charge number Z
+num_species=2
+
+species0_count=200
+species0_mass=1.0
+species0_charge=1.0
+species0_temperature=2.0
+
+species1_count=200
+species1_mass=4.0
+species1_charge=1.0
+species1_temperature=0.5

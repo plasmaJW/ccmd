@@ -1,0 +1,32 @@
+# Example: start from a Fortran DumpWrite pair.
+# Corresponds to the Fortran run with Na=Nb=1024, ma=mb=1, Za=Zb=1,
+# alpha=1 (= coupling_gamma), rmin=0.01, dt0=1e-3.
+# Read docs/FORTRAN_INTEROP.txt before using this with other dumps.
+
+run_mode=gamma
+coupling_gamma=1.0
+dt=0.001
+rmin2=0.0001
+# rmax = 0.4 L, the largest cutoff for which minimum image equals the
+# Fortran explicit image sum (see docs/FORTRAN_INTEROP.txt)
+rmax2=25.80318
+num_steps=200
+output_interval=20
+output_file=output/fortran_import.csv
+
+init_mode=fortran_dump
+fortran_pos_file=input/fortran_example/t=  0.0010_pos.csv
+fortran_vel_file=input/fortran_example/t=  0.0010_vel.csv
+
+# Species in the SAME ORDER as the Fortran run: first Na, then Nb.
+# Temperatures are ignored for a dump (the velocities are in the file).
+num_species=2
+species0_count=1024
+species0_mass=1.0
+species0_charge=1.0
+species1_count=1024
+species1_mass=1.0
+species1_charge=1.0
+
+# the state at t=0.001 is Fortran step 1
+start_step=1

@@ -1,0 +1,60 @@
+# ============================================================
+#  md_sim_gpu template: two-temperature relaxation, fresh start
+#  usage:   ./md_sim_gpu input/run_gpu.in
+# ============================================================
+# Copy this file and edit the copy for each run.
+# Defaults below follow the paper setup (Ta=4, Tb=1, equal masses, Gamma=1).
+
+backend=gpu
+gpu_block_size=256
+
+# --- physics (gamma mode: box = N^(1/3), inter-particle spacing = 1) ---
+run_mode=gamma
+coupling_gamma=1.0          # Gamma
+rmin2=0.0001                # rmin^2  (rmin = 0.01)
+# rmax2 not set = no cutoff: every pair within the nearest periodic image.
+# (Setting it does not speed up the GPU kernel; see README.)
+
+# --- time stepping ---
+dt=0.001
+num_steps=20000             # t_end = 20  (N=8192: ~27 ms/step -> ~10 min)
+
+# --- run folder ---
+# Every run gets its own folder:  <run_root>/<name>/<name>Data/  (timeseries.csv,
+# setup.in = copy of this file, run_info.txt) and <run_root>/<name>/dump/.
+# <name> = run_name if given, else D=YYYYMMDD+T=HHMMSS. Existing folders are
+# never overwritten (_2, _3 ... is appended).
+run_root=output
+# run_name=my_run          # uncomment to name the folder after the experiment
+
+# --- output ---
+output_interval=10          # each output also computes the potential on the
+                            # GPU (about one extra force evaluation), so
+                            # output_interval=10 adds ~10% to the run time
+
+# --- checkpoints (restart: init_mode=file, init_file=<printed path>, start_step=<step>) ---
+dump_interval=5000
+dump_format=native          # native | fortran | both
+
+# --- initial state ---
+init_mode=random
+random_seed=20261009
+
+# Temperatures here are the NORMALIZED temperatures (gamma-mode convention),
+# i.e. what the output columns will show. (The Fortran code wanted half of
+# these as Ta0/Tb0 -- see docs/FORTRAN_INTEROP.txt.)
+num_species=2
+species0_count=4096
+species0_mass=1.0
+species0_charge=1.0
+species0_temperature=4.0
+species1_count=4096
+species1_mass=1.0
+species1_charge=1.0
+species1_temperature=1.0
+
+# --- higher-order moments (default list = Fortran's M02..M32) ---
+# moments=M02 M03 M04 M11 M12 M13 M20 M21 M22 M30 M31 M32
+# moment_frame=random       # random (each species about its own flow) | total (Fortran)
+# moment_interval=0         # 0 = same as output_interval
+# progress_seconds=10       # console progress line at most every 10 s
