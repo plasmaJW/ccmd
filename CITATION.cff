@@ -17,7 +17,14 @@ authors:
 version: "78"
 date-released: "2026-11-27"
 license: GPL-3.0-or-later
-doi: 10.5281/zenodo.24591546
+doi: 10.5281/zenodo.24591545
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24591545
+    description: "All versions (concept DOI)"
+  - type: doi
+    value: 10.5281/zenodo.24591546
+    description: "Version 78"
 repository-code: "https://github.com/plasmaJW/ccmd"
 keywords:
   - molecular dynamics

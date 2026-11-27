@@ -1,6 +1,6 @@
 # CCMD — Coulomb-Collision Molecular Dynamics
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24591546.svg)](https://doi.org/10.5281/zenodo.24591546)
+[![DOI](https://zenodo.org/badge/github/1474520643.svg)](https://doi.org/10.5281/zenodo.24591545)
 
 CCMD is a GPU molecular dynamics code for Coulomb and screened-Coulomb (Yukawa)
 plasmas. It resolves the Coulomb collisions between charged particles directly
@@ -19,8 +19,8 @@ measured as a reference for kinetic theory.
   units (gamma mode), initialization and moment definitions, rewritten in CUDA C.
 - Authors: see `AUTHORS`. License: GNU General Public License v3.0 or later
   (`LICENSE`, `NOTICE`).
-- Citation: see `CITATION.cff`. All versions: doi:10.5281/zenodo.24591546
-  (each release also has its own DOI on Zenodo).
+- Citation: see `CITATION.cff`. All versions: doi:10.5281/zenodo.24591545;
+  version 78: doi:10.5281/zenodo.24591546.
 - Documentation: `docs/*.txt` (mostly in Korean).
 
 The rest of this file is the developer README of the md-sim series.
