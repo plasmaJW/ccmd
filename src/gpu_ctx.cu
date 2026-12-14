@@ -58,6 +58,8 @@ extern "C" int gpu_ctx_init(GpuCtx *ctx, const ParticleSystem *ps, int block_siz
 
     ctx->n = n;
     ctx->block_size = (block_size > 0) ? block_size : 256;
+    ctx->sp_ns = 0;                                     /* md-sim-79: gpu_species_setup */
+    ctx->d_sp = NULL; ctx->h_sp = NULL; ctx->d_pe_sp = NULL; ctx->h_pe_sp = NULL;
 
     /* which GPU this process got (several runs share a node on batch systems) */
     int dev = 0;
@@ -111,6 +113,10 @@ extern "C" void gpu_ctx_free(GpuCtx *ctx)
     cudaFree(ctx->d_fix);
     ctx->d_fix = NULL;
     free(ctx->h_buf_x); free(ctx->h_buf_y); free(ctx->h_buf_z);
+    if (ctx->d_sp) cudaFree(ctx->d_sp);                 /* md-sim-79 */
+    if (ctx->d_pe_sp) cudaFree(ctx->d_pe_sp);
+    free(ctx->h_sp); free(ctx->h_pe_sp);
+    ctx->d_sp = NULL; ctx->h_sp = NULL; ctx->d_pe_sp = NULL; ctx->h_pe_sp = NULL; ctx->sp_ns = 0;
 
     ctx->d_pos_x = ctx->d_pos_y = ctx->d_pos_z = NULL;
     ctx->d_vel_x = ctx->d_vel_y = ctx->d_vel_z = NULL;
@@ -118,6 +124,42 @@ extern "C" void gpu_ctx_free(GpuCtx *ctx)
     ctx->d_mass = ctx->d_charge = ctx->d_pe = NULL;
     ctx->h_buf_x = ctx->h_buf_y = ctx->h_buf_z = NULL;
     ctx->n = 0;
+}
+
+/* md-sim-79: one-pass species_energy buffers (include/gpu_ctx.h). Returns 1 (nothing set up) when
+ * ns is outside 2..4 or a species id is out of range; the caller then uses the masked calls. */
+extern "C" int gpu_species_setup(GpuCtx *ctx, const ParticleSystem *ps, int ns)
+{
+    int n = ctx->n;
+    if (ns < 2 || ns > 4) return 1;
+    for (int i = 0; i < n; i++) if (ps->species_id[i] < 0 || ps->species_id[i] >= ns) return 1;
+    ctx->h_sp = (int *)malloc(sizeof(int) * (size_t)n);
+    ctx->h_pe_sp = (double *)malloc(sizeof(double) * (size_t)ns * n);
+    if (!ctx->h_sp || !ctx->h_pe_sp) { fprintf(stderr, "gpu_species_setup: host allocation failed\n"); return -1; }
+    for (int s = 0; s < 4; s++) { ctx->sp_q[s] = 0.0; ctx->sp_q2[s] = 0.0; }
+    for (int i = 0; i < n; i++) {
+        int s = ps->species_id[i];
+        ctx->h_sp[i] = s;
+        ctx->sp_q[s] += ps->charge[i];
+        ctx->sp_q2[s] += ps->charge[i] * ps->charge[i];
+    }
+    CUDA_CHECK(cudaMalloc(&ctx->d_sp, sizeof(int) * (size_t)n));
+    CUDA_CHECK(cudaMalloc(&ctx->d_pe_sp, sizeof(double) * (size_t)ns * n));
+    CUDA_CHECK(cudaMemcpy(ctx->d_sp, ctx->h_sp, sizeof(int) * (size_t)n, cudaMemcpyHostToDevice));
+    ctx->sp_ns = ns;
+    return 0;
+}
+
+extern "C" int gpu_species_reduce(GpuCtx *ctx, double *A)
+{
+    int n = ctx->n, ns = ctx->sp_ns;
+    CUDA_CHECK(cudaMemcpy(ctx->h_pe_sp, ctx->d_pe_sp, sizeof(double) * (size_t)ns * n, cudaMemcpyDeviceToHost));
+    for (int k = 0; k < ns * ns; k++) A[k] = 0.0;
+    for (int i = 0; i < n; i++) {
+        const int s = ctx->h_sp[i];
+        for (int t = 0; t < ns; t++) A[s * ns + t] += ctx->h_pe_sp[(size_t)t * n + i];
+    }
+    return 0;
 }
 
 /* md-sim-40: replace the device charges (species_energy masking); Ewald sums follow */

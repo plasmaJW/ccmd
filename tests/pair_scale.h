@@ -12,7 +12,7 @@
  * net force and dividing by sqrt(mean S) give the same number. In a strongly
  * coupled state the neighbours push from all sides, the net force is much
  * smaller than the pair forces, and |dF| / |F| grows with Gamma although the
- * arithmetic is just as good (Hangang pr_check, N 1e5: 2.3e-7 at Gamma 0.1,
+ * arithmetic is just as good (GH200 check, N 1e5: 2.3e-7 at Gamma 0.1,
  * 1.56e-6 at Gamma 10). pair_rel_error() divides by sqrt(sum_i S_i) instead,
  * which does not depend on the coupling.
  *

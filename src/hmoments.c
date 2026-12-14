@@ -110,6 +110,13 @@ int hm_compute(const ParticleSystem *ps, int species, int frame, int l, int k,
     return n;
 }
 
+/* md-sim-80: every (l,k) up to kmax[l] for one group in one pass (used by entropy.c) */
+int hm_group_moments(const ParticleSystem *ps, int species, int frame, const int kmax[HM_LMAX + 1],
+                     double acc[HM_LMAX + 1][HM_KMAX + 1][HM_MAXC], double *vT_out, double V_out[3])
+{
+    return group_moments(ps, species, frame, kmax, acc, vT_out, V_out);
+}
+
 /* "M02 M20,M30" -> list of (l,k). Returns count, or -1 on a bad token. */
 static int parse_list(const char *spec, int lk[][2], int max)
 {

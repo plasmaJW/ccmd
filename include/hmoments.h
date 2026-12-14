@@ -42,4 +42,10 @@ void hm_close(void);
 int  hm_compute(const ParticleSystem *ps, int species, int frame, int l, int k,
                 double *out, double *vT_out, double V_out[3]);
 
+/* md-sim-80: all (l,k) with k <= kmax[l] (kmax[l] = -1 skips l) for one group in one pass.
+ * acc must be double[HM_LMAX+1][HM_KMAX+1][HM_MAXC] (hermite.h). Returns the group's count. */
+#include "hermite.h"
+int  hm_group_moments(const ParticleSystem *ps, int species, int frame, const int kmax[HM_LMAX + 1],
+                      double acc[HM_LMAX + 1][HM_KMAX + 1][HM_MAXC], double *vT_out, double V_out[3]);
+
 #endif /* HMOMENTS_H */

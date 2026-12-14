@@ -191,8 +191,8 @@ __global__ void k_m2l(FmmDev d, int l, int c0)   /* md-sim-58: target cells c0 +
 /* md-sim-69: the M2L of all levels in ONE launch, the L2L after it level by level.
  * Until md-sim-68 every level was one k_m2l launch (interaction sum + parent L2L in fmmg_m2l_finish), so the
  * launches ran one after another and each upper level (8, 64, 512 cells) cost at least the latency of one
- * block (~2 ms on GH200) while most SMs idled: M2L time = ~7-11 ms + 5.5 us x cells per GPU (GH200 job
- * 1275696, 1-4 GPUs). The interaction sums do not depend on other levels; only the L2L needs the parent's
+ * block (~2 ms on GH200) while most SMs idled: M2L time = ~7-11 ms + 5.5 us x cells per GPU (GH200,
+ * 1-4 GPUs). The interaction sums do not depend on other levels; only the L2L needs the parent's
  * final local expansion. k_m2l_all: blocks over the target cells of every level (upper levels first), the same
  * group partial sums in the same order as k_m2l, stored RAW in the coefficient's own slot of Lc (m >= 0;
  * only fmmg_m2l_finish reads it, and only its own slot). k_l2l: per level, reads that slot back (exact) and

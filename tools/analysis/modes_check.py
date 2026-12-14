@@ -5,7 +5,7 @@ Why (docs/PLASMA_OSCILLATION.txt): init_mode=random puts S(k) = 1 into the longe
 equilibrium plasma has S(k) ~ (k lambda_D)^2 << 1. That energy becomes a plasma oscillation at k = 2 pi/L,
 which hardly decays when every particle has the same Z/m (OCP), and a rescale / NHC thermostat keeps it.
 It shows as a kinetic anisotropy of ~1e-3 T at N 1e5 (docs/PLASMA_OSCILLATION.txt).
-This tool measures it from dumps (numpy only; based on the Hangang aniso_check_v1.py jk, 11/22).
+This tool measures it from dumps (numpy only).
 
 usage:
   python3 tools/analysis/modes_check.py <state file | run folder> [...] [--L <box>] [--from-step S] [--max M]
@@ -29,7 +29,7 @@ it prints
 where w = v - (mean velocity of the particle's species). In thermal equilibrium RL and RT are
 exponentially distributed with mean 1 per state. An excited plasma oscillation gives RL >> 1 (and S > its
 equilibrium value), RT ~ 1. A shear flow would give RT >> 1.
-With one charge per particle (OCP) RL, RT along the axes are Hangang's R_aa(k_a) and R_ab(k_b).
+With one charge per particle (OCP) RL, RT along the axes are the density-mode ratios R_aa(k_a) and R_ab(k_b).
 Summary per input: mean over the states; 'EXCITED' when the mean RL over the three axes is above
 1 + 4/sqrt(3 n_states) (4 standard deviations of a thermal mean; at least 2).
 Exit status: 0 always (it is a diagnostic).

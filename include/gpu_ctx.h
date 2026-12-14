@@ -40,6 +40,13 @@ typedef struct {
     double *h_buf_x, *h_buf_y, *h_buf_z;
 
     int block_size;
+
+    /* md-sim-79: species_energy in one pass over the pairs (gpu_species_setup, gpu_potential_species).
+     * NULL / 0 until gpu_species_setup; species ids and charges do not change during a run. */
+    int sp_ns;                 /* 2..4 when set up, else 0 */
+    int *d_sp, *h_sp;          /* [n] species id */
+    double *d_pe_sp, *h_pe_sp; /* [sp_ns n]: pe_sp[t n + i] = half of particle i's pair sum over species t */
+    double sp_q[4], sp_q2[4];  /* sum Z and sum Z^2 per species (constant terms) */
 } GpuCtx;
 
 /* Allocates every device and staging buffer for n particles and uploads
@@ -63,6 +70,10 @@ int gpu_upload_state(GpuCtx *ctx, const ParticleSystem *ps);
 int gpu_download_state(GpuCtx *ctx, ParticleSystem *ps);
 int gpu_download_forces(GpuCtx *ctx, Vec3 *force);
 int gpu_set_charges(GpuCtx *ctx, const double *charge);   /* md-sim-40, species_energy */
+/* md-sim-79: buffers for the one-pass species_energy (2..4 species; once, before the loop) */
+int gpu_species_setup(GpuCtx *ctx, const ParticleSystem *ps, int ns);
+/* md-sim-79: download pe_sp and reduce in index order: A[s ns + t] = sum over i of species s of pe_sp[t n + i] */
+int gpu_species_reduce(GpuCtx *ctx, double *A);
 
 #ifdef __cplusplus
 }

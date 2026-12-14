@@ -218,6 +218,9 @@ void write_run_info(const SimParams *p, const char *input_file, int n_particles)
     fprintf(f, "moments          %s  (frame=%s, every %d steps)\n", p->moments,
             p->moment_frame ? "total" : "random",
             p->moment_interval > 0 ? p->moment_interval : p->output_interval);
+    if (p->entropy)   /* md-sim-80 */
+        fprintf(f, "entropy          on  (moments %s, pair %s, every %d steps)\n", p->entropy_moments,
+                p->entropy_pair ? "on" : "off", p->entropy_interval > 0 ? p->entropy_interval : p->output_interval);
     if (p->dump_interval > 0) {
         fprintf(f, "dumps            ../dump every %d steps (%s)\n", p->dump_interval,
                 p->dump_format == DUMP_NATIVE ? "native" : p->dump_format == DUMP_FORTRAN ? "fortran" : "both");

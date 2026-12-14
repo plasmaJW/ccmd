@@ -1,0 +1,153 @@
+md-sim-80: 엔트로피 진단 (entropy.csv) 과 열역학 적분 도구                                    2026-12-03
+====================================================================================================
+코드: include/entropy.h, src/entropy.c, src/diag.c (diag_pair_hist), tools/entropy/entropy_ti.py.
+시험: tests/test_entropy.c, tests/test_entropy_run.sh (make test), make gpu-entropy-test (GPU).
+
+0. 무엇을 재는가
+----------------
+N 입자 계의 Gibbs 엔트로피 S = -int rho_N ln rho_N 는 Hamilton 운동에서 정확히 상수다 (Liouville).
+그래서 MD 에서 재는 엔트로피는 정보를 일부 버린 (coarse-grained) 양이다. 이 판은 세 단계를 준다.
+
+  (1) 운동 엔트로피 s_kin: 1 입자 속도분포 f_s 만 본다 (Boltzmann H). 상관을 모두 버린 값.
+  (2) 2 체 배치 엔트로피 s2: 위치의 2 체 상관 g_st(r) 로 더하는 몫. s_kin + s2 는 2 체 상관까지 넣은 값.
+  (3) 평형 과잉 엔트로피 s_ex(Gamma): 여러 Gamma 의 평형 run 에서 열역학 적분으로 낸다 (다체 상관 모두 포함).
+
+모든 값은 1 입자당, k_B 단위다. 엔트로피의 절대값에는 상수 (h 가 없는 고전 계의 기준) 가 들어가므로,
+시간 변화와 차이만 물리적 뜻이 있다.
+
+1. 운동 엔트로피 (entropy=on)
+-----------------------------
+종 s 의 1 입자당 엔트로피 s_s = -(1/N_s) int f_s ln f_s d^3v 를, 같은 밀도, 유속, 온도의 Maxwell 분포
+f_M,s 주위로 나눈다.
+
+  s_s = s_M,s + ds_s
+  s_M,s = -ln n_s + (3/2) ln(pi v_T,s^2) + 3/2          (Maxwell 부분; 정확한 식)
+  ds_s  = -<ln(f_s/f_M,s)>_{f_s}                         (비 Maxwell 부분; 늘 <= 0)
+
+  - n_s = N_s/V, v_T,s = sqrt(2 T_s/m_s) (코드 단위). 속도는 종 자신의 평균 속도 기준 (random frame).
+  - 둘째 식이 정확한 이유: ln f_M,s = const - (w/v_T)^2 이고, f_s 와 f_M,s 는 <w^2> 가 같다.
+  - ds_s 는 f_s/f_M,s 를 Grad 전개 (hermite.h) 로 근사해서 낸다:
+        f_s/f_M,s ~ 1 + psi(s),   psi = sum_{lk} (1/sigma_k^l) M^{lk} . P^l(s) L_k^{(l+1/2)}(s^2)
+    M^{lk} 는 M<l><k>.csv 와 같은 모멘트, s = w/v_T.
+  - 두 가지로 낸다:
+      dkin2: 2 차 근사  ds = -1/2 sum_{lk} (M^{lk} . M^{lk}) / sigma_k^l
+             (M.M 은 모든 지표에 대한 완전 축약; 정규직교 기저의 -1/2 sum a^2 와 같다)
+      dkin : Grad 꼴  ds = -(1/N_s) sum_i ln(1 + psi(s_i))   (입자에 대한 평균)
+             분포가 잘린 Grad 꼴이면 정확하다. psi 가 작으면 dkin2 와 같다.
+    시험 (tests/test_entropy.c): f = f_M (1 + eps L_2(s^2)), eps 0.1 (m02 = 0.14) 에서
+      정확한 값 -0.00775, dkin -0.00770, dkin2 -0.00927 (2 차 근사가 20 % 크다).
+      bi-Maxwell (T_par/T_perp = 1.1/0.95): 정확한 값 -0.003638, dkin -0.003614, dkin2 -0.003755.
+    그래서 skin_s 와 s_kin 에는 dkin 을 쓴다. 1 + psi < 1e-3 인 입자는 1e-3 으로 자르고 nclip_s 에 센다.
+    nclip 이 0 이 아니면 그 줄의 dkin 은 믿지 않는다 (입자 수에 비해 모멘트가 많거나 분포가 Grad 꼴에서 멀다).
+
+  표본 잡음과 보정:
+  - N_s 개 입자의 표본 모멘트는 잡음 때문에 M.M/sigma 를 평균 (2l+1)/N_s 만큼 키운다 (Maxwell 표본에서 정확).
+    그래서 ds 는 평균 -1/2 sum (2l+1)/N_s 만큼 아래로 치우친다. dkin2, dkin 은 이 몫 (bias_s 열) 을 뺀 값이다.
+  - 한 줄의 잡음 (sd_s 열): 1/2 sqrt(2 nu)/N_s, nu = sum (2l+1).
+    기본 집합 (아래) 에서 nu = 11: N_s 512 이면 4.6e-3, N_s 40960 이면 5.7e-5.
+  - 신호의 크기 (참고): 두 종 온도 이완 조건에서 m02 극값 0.08–0.1 이면 ds ~ -1/2 m02^2 = -3e-3 – -5e-3.
+
+  모멘트 집합 (entropy_moments):
+  - 기본값 "M02 M03 M04 M11 M20" (nu = 11). Grad 13 모멘트 (M20, M11) 와 등방 Sonine 3 개.
+  - M00, M01, M10 은 정의상 0 이라 목록에 있어도 빠진다.
+  - 집합이 클수록 잡음 (sd ∝ sqrt(nu)) 과 잘림 (nclip) 이 커진다. 시험 run (N_s 512) 에서 M<l><k> 12 개 집합은
+    nclip 이 0–17, dkin 이 +0.01 – +0.3 (물리적으로 불가능한 양수) 까지 흔들렸다. 기본 집합은 nclip 0.
+    고차 모멘트가 실제로 큰 run (강자기장의 M21, M30 등) 에서만 늘리고, 그때는 N_s 가 커야 한다.
+  - 큰 이방성이나 강한 비 Maxwell 분포 (psi 가 1 에 가까움) 에서는 Grad 근사 자체가 맞지 않는다.
+
+2. 2 체 배치 엔트로피 (entropy_pair=on, 기본; entropy=on 일 때만)
+-----------------------------------------------------------------
+  s2 = -(1/N) sum_{s<=t} (P_st/V) int [g_st ln g_st - g_st + 1] 4 pi r^2 dr
+  P_st = N_s (N_s - 1)/2 (s = t),  N_s N_t (s != t)
+  - 혼합물의 2 체 과잉 엔트로피 -(1/2n) sum_{st} n_s n_t int [...] d^3r 과 같다.
+  - g_st 는 gr_steps 의 g(r) 와 같은 histogram 이다 (gr_rmax 기본 5 r0, gr_bins 기본 250, 최소 영상).
+    r > gr_rmax 의 꼬리는 빠진다. 피적분 함수가 h^2/2 (h = g - 1) 라서 꼬리는 작지만, 강결합의 진동이
+    5 r0 넘어 남는 경우에는 gr_rmax 를 늘린다 (L/2 이하).
+  - 잡음 보정: bin 의 쌍 수 c 가 Poisson 이면 g ln g - g + 1 의 기대값이 1/(2 mu) 만큼 커진다
+    (mu = g = 1 일 때의 기대 쌍 수). 1 입자당으로는 0 이 아닌 bin 하나에 1/(2N). s2 는 이 몫을 더한 값이고,
+    s2_raw 는 보정 전이다. 작은 r 의 bin 은 mu >= 20 이 되도록 r = 0 부터 합친다 (N 1e5, dr 0.02 r0 이면
+    r < 0.04 r0 만 합쳐진다). 이상기체 (균일 무작위 위치) 시험에서 보정 뒤 s2 = 0 (-4e-5 +- 1e-4, N 40000).
+  - s2 는 2 체 근사다. 3 체 이상의 상관은 빠진다. 강결합에서 s_ex 와의 차가 그 몫이다 (4 절).
+  - s2_<st> 열은 쌍별 몫 (보정 포함), s2 는 합, s_total = s_kin + s2.
+
+3. 입력과 출력
+--------------
+  entropy=on               (기본 off) <data>/entropy.csv
+  entropy_interval=0       0 이면 output_interval. 전체 step 격자 (이어 돌리기에서도 같은 줄).
+  entropy_moments=M02 M03 M04 M11 M20
+  entropy_pair=on|off      (기본 on)
+  gr_rmax, gr_bins         s2 의 histogram (g(r) 출력과 같은 key)
+
+  entropy.csv 열:
+    step, time
+    종마다: vT_s<k>, sM_s<k>, dkin2_s<k>, dkin_s<k>, bias_s<k>, sd_s<k>, nclip_s<k>, skin_s<k> (= sM + dkin)
+    종마다, 모멘트마다: d<l><k>_s<k> = -1/2 M.M/sigma (보정 전; 어느 모멘트가 기여하는지 보는 용도)
+    s_kin = sum_s (N_s/N) skin_s
+    (entropy_pair=on) s2_<s><t> (s <= t), s2_raw, s2, s_total
+  시작 줄: "Entropy: <path> every K steps; kinetic part with M moment(s), pair part s2 from g(r) up to r = .. r0 (.. bins)"
+  run_info.txt: "entropy  on  (moments ..., pair on, every K steps)"
+
+  비용 (CPU 한 코어, 출력 줄마다): 운동 부분 N 1e5 에서 7 ms. 2 체 부분은 쌍 거리 histogram 이라
+  N 1e5, gr_rmax 5 에서 약 1.5–2 s 다 (md-sim-80 에서 셀을 rmax/2 로 줄여 약 40 % 줄였다; g(r) 파일은 그대로).
+  GPU run 에서도 host 에서 계산한다 (출력 step 에 이미 내려받는 상태를 쓴다). 줄이 많은 run (예: 출력 간격
+  0.032 t0, 12500 step) 에서는 entropy_interval 을 output_interval 의 몇 배로 두거나 entropy_pair=off 로 한다.
+
+  궤적에는 영향이 없다 (entropy on/off 의 timeseries.csv 가 byte 동일; tests/test_entropy_run.sh).
+
+4. 평형 과잉 엔트로피: tools/entropy/entropy_ti.py
+--------------------------------------------------
+  s_ex(G) = u_ex(G) - f_ex(G),   f_ex(G) = f_ex(G_1) + int_{G_1}^{G} u_ex(G') dG'/G'
+  - u_ex = 1 입자당 퍼텐셜 에너지 / T (Ewald/FMM 규약: 배경 포함; species_energy.csv 의 u_total / T).
+  - G = coupling_gamma / T_reported (docs/UNITS.txt). 정의의 상수배는 dG/G 에서 지워진다.
+  - G_1 아래는 Debye–Hückel: u_DH = -(4 pi G sum_s x_s Z_s^2)^{3/2}/(8 pi), f_DH = (2/3) u_DH, s_DH = u_DH/3.
+    G_1 의 측정값이 u_DH 와 10 % 넘게 다르면 경고한다.
+  - 적분: ln G 에 대한 3 차 Hermite 보간 (3 점 기울기). 점을 하나 걸러 뺀 적분과의 차를 함께 낸다.
+  - 쓰는 법:
+      python3 tools/entropy/entropy_ti.py --runs run1 run2 ... --tmin 5 [--tmax ..] [--out ti.csv]
+      python3 tools/entropy/entropy_ti.py --table u.csv [--x 0.5,0.5 --Z 1,2]   (열 Gamma,u_over_T[,u_err])
+      python3 tools/entropy/entropy_ti.py --selftest
+    run 폴더는 species_energy=on 이어야 한다. 평형 구간만 쓰도록 --tmin 을 준다 (thermostat 끝 뒤).
+    오차는 8 block 의 표준오차를 사다리꼴 무게로 전파한 값이다 (적분 오차는 따로; 위의 점검 줄).
+  - 평형 상태에만 쓴다 (한 온도). 두 온도 상태나 이완 중에는 뜻이 없다.
+  - Gamma 격자는 비 1.5 안팎으로 촘촘해야 한다. 시험에서 비 3 의 격자는 점 하나 걸러 뺀 차가 0.17 이었다.
+
+  예 (OCP, N 512, CPU Ewald, dt 0.004, thermostat 1000 step 뒤 NVE 2000 step, Gamma 0.01–2.9 의 14 점, 비 1.55;
+  --tmin 5; s2 는 같은 구간의 entropy.csv 평균):
+      Gamma    u/T       s_ex (TI)          s2 (평균)          s2/s_ex
+      0.0900   -0.0459   -0.0147 +- 0.0010   -0.0043 +- 0.0044   (s2 잡음이 큼)
+      0.215    -0.148    -0.0411 +- 0.0014   -0.0235 +- 0.0045   0.57
+      0.330    -0.260    -0.0680 +- 0.0023   -0.0407 +- 0.0049   0.60
+      0.512    -0.448    -0.105  +- 0.002    -0.0577 +- 0.0058   0.55
+      0.764    -0.728    -0.154  +- 0.003    -0.0959 +- 0.0058   0.62
+      1.23     -1.281    -0.243  +- 0.002    -0.156  +- 0.005    0.64
+      1.93     -2.157    -0.361  +- 0.003    -0.211  +- 0.006    0.58
+      2.91     -3.483    -0.540  +- 0.008    -0.301  +- 0.005    0.56
+    - u/T at Gamma 2.91 (Gamma_WS 4.69) 는 OCP 문헌의 적합식 값 (약 -3.47) 과 맞는다.
+    - 점 하나 걸러 뺀 적분과의 차는 최대 0.029 (큰 Gamma 쪽). N 512 의 u 잡음이 대부분이다.
+    - 가장 작은 Gamma 0.01 에서 u/T -0.0022 +- 0.0002, DH -0.0018 (경고가 나오지만 1.7 sigma).
+    - s2/s_ex 의 기준: Debye–Hückel 극한에서 h = -(Gamma/r) e^{-kappa r}, s2 = -(n/4) int h^2 d^3r = -kappa^3/(32 pi n),
+      s_ex = u/3 = -kappa^3/(24 pi n) 이라 s2/s_ex = 3/4 다 (2 체 근사는 약결합에서도 s_ex 전체가 아니다).
+      측정한 0.55–0.64 는 Gamma 0.2–2.9 에서 3 체 이상 몫이 s_ex 의 약 40 % 임을 뜻한다.
+      Gamma < 0.1 의 s2 는 N 512 의 한 줄 잡음 (2 체 부분 약 0.005) 보다 작아 비율을 낼 수 없다.
+    - 같은 run 의 dkin (평형이라 0 이어야 함) 은 |dkin| <= 0.005, 한 줄 잡음 sd 0.0046 과 같은 크기다.
+
+5. 해석 메모
+------------
+  - 두 종 온도 이완 같은 과정에서 s_kin 은 단조 증가할 필요가 없다. 강결합에서는 운동–퍼텐셜 에너지가 오가므로
+    s_kin 이 진동할 수 있고, 그 몫은 s2 의 변화가 일부 상쇄한다. s_total = s_kin + s2 가 2 체 수준의 H 정리 시험이다.
+  - s_M 의 변화가 엔트로피 생성의 대부분이다. 등질량, 온도 1 과 0.5 → 0.75 이면 1 입자당
+    (3/4)[ln(0.75/1) + ln(0.75/0.5)] = 0.088. 비 Maxwell 부분은 그 5 % 안팎이다.
+  - 평형에서 s_kin = s_M (dkin = 0) 이고, s2 → s_ex 의 2 체 근사다. 4 절의 s_ex 와 견주면 3 체 이상 몫이 나온다.
+
+6. 시험 결과 (md-sim-80, CPU)
+-----------------------------
+  tests/test_entropy.c:
+    Maxwell 표본 N 2e5 x 8: <dkin2> 1.3e-5 +- 7.3e-6, <dkin> 1.2e-5 +- 7.9e-6 (보정 전 -1.07e-4, 예상 -1.20e-4)
+    s_M = -ln n + 3/2 ln(pi vT^2) + 3/2 (1e-12)
+    Grad 분포 eps 0.05, 0.1: dkin = 정확한 값 (-0.00205 / -0.00208, -0.00770 / -0.00775)
+    bi-Maxwell d 0.05: dkin2 = -3/2 d^2 (-0.003755 / -0.003750), dkin = 정확한 값 (-0.003614 / -0.003638)
+    이상기체 s2 = 0 (보정 전 -9.3e-3), 변위 준 단순입방격자 s2 = -1.73
+  tests/test_entropy_run.sh: 열, s2 = gr_step 파일로 다시 낸 값 (6 자리), entropy on/off 궤적 동일,
+    chain == straight, 입력 오류.
+  tools/entropy/entropy_ti.py --selftest: u = -C G^1.5 + a G^2 (비 1.25 격자) 에서 s_ex 오차 1.3e-3 (상대),
+    Debye–Hückel 자료에서 s_ex = u/3 (2e-7).

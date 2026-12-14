@@ -21,6 +21,7 @@
 #include "rundir.h"
 #include "posopt.h"
 #include "hmoments.h"
+#include "entropy.h"
 #include "ewald.h"
 #include "fmm.h"
 #include "force_core.h"
@@ -200,6 +201,7 @@ static int write_periodic_checkpoint(const SimParams *p, const ParticleSystem *p
     fsync_path(ckpt);
     fsync_file(g_out);
     hm_sync();
+    en_sync();   /* md-sim-80 */
     diag_sync();
     thermo_sync();   /* md-sim-76 */
     bmom_sync();
@@ -275,12 +277,16 @@ static int cpu_pot_masked(void *arg, ParticleSystem *ps, const double *q, double
 static double g_legacy_e0 = 0.0, g_legacy_vratio = 1.0;
 
 /* species_energy row (and g(r) when due) at an output step; pe = full potential */
-static int diag_output(const SimParams *p, ParticleSystem *ps, int step, double pe, DiagPotFn pot, void *arg)
+/* md-sim-79: ust_done = u_st already computed in one pass (gpu_potential_species), else NULL: masked calls */
+static int diag_output(const SimParams *p, ParticleSystem *ps, int step, double pe, DiagPotFn pot, void *arg,
+                       const double *ust_done)
 {
     if (p->species_energy && p->num_species <= MAX_SPECIES) {
         double ust[MAX_SPECIES * MAX_SPECIES] = {0};
-        if (p->num_species > 1) {
-            if (diag_species_pe(p, ps, pot, arg, ust) != 0) return -1;
+        if (ust_done) {
+            for (int k = 0; k < p->num_species * p->num_species; k++) ust[k] = ust_done[k];
+        } else if (p->num_species > 1) {
+            if (diag_species_pe(p, ps, pot, arg, ust, pe) != 0) return -1;
         } else {
             ust[0] = pe;
         }
@@ -288,6 +294,21 @@ static int diag_output(const SimParams *p, ParticleSystem *ps, int step, double 
     }
     return 0;
 }
+
+#ifdef MD_HAVE_CUDA
+/* md-sim-79: potential evaluations per energy row for the masked species_energy (1 for the energy line,
+ * ns self masks, the pairs whose mask is not every particle) */
+static int masked_calls_per_row(const SimParams *p, const ParticleSystem *ps)
+{
+    int ns = p->num_species, c = 1;
+    if (!p->species_energy || ns < 2) return 1;
+    int cnt[MAX_SPECIES] = {0};
+    for (int i = 0; i < ps->n; i++) if (ps->species_id[i] >= 0 && ps->species_id[i] < ns) cnt[ps->species_id[i]]++;
+    c += ns;
+    for (int s = 0; s < ns; s++) for (int t = s + 1; t < ns; t++) if (cnt[s] + cnt[t] != ps->n) c++;
+    return c;
+}
+#endif
 
 /* per-species velocity-rescale thermostat (preparation); returns 1 if applied */
 /* md-sim-77 (docs/PLASMA_OSCILLATION.txt): init_mode=random has S(k) = 1 at the longest wavelengths,
@@ -605,7 +626,7 @@ static int run_cpu(SimParams *p, ParticleSystem *ps, FILE *out)
             emit_output(out, p, ps, step, pe, energy0, &d);
             progress(p, step, &d);
             if (mpi_check_same(ps, p->start_step + step, pe) != 0) { rc = -1; break; }
-            if (with_e && diag_output(p, ps, step, pe, cpu_pot_masked, &parg) != 0) { rc = -1; break; }
+            if (with_e && diag_output(p, ps, step, pe, cpu_pot_masked, &parg, NULL) != 0) { rc = -1; break; }
             if (stress_ctx) {   /* md-sim-47 */
                 double W[6];
                 ewald_virial(stress_ctx, ps, p->rmin2, p->gamma, W, NULL);
@@ -616,6 +637,11 @@ static int run_cpu(SimParams *p, ParticleSystem *ps, FILE *out)
         if (diag_vacf_due(p, step) && !skip0) diag_vacf_sample(p, ps);   /* md-sim-42 */
         if (hm_due(p, step) && !skip0) {
             hm_write(p, ps, p->start_step + step);
+        }
+        if (en_due(p, step) && !skip0 && en_write(p, ps, p->start_step + step) != 0) {   /* md-sim-80 */
+            free(force);
+            free(force_new);
+            return -1;
         }
         if (dump_due(p, step) && write_dumps(p, ps, step) != 0) {
             free(force);
@@ -843,6 +869,26 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
     if (p->legacy_rescale) g_legacy_e0 = diag_legacy_k(p, ps) + p->legacy_pe_factor * pe0 / ps->n;
     double t_steps = 0.0;   /* md-sim-65: wall time of the integration steps alone (force + integrate) */
     int n_steps = 0;
+    /* md-sim-79: species_energy in one FP64 pass over the pairs (all-pairs or Ewald on one GPU, 2-4 species);
+     * otherwise (FMM, gpu_count > 1, explicit images) the masked calls. MD_SPECIES_PE_MASK=1 forces the
+     * masked calls (tests/test_species_pe_gpu.sh compares the two). */
+    int sp_onepass = 0;
+    if (p->species_energy && p->num_species > 1) {
+        const char *ev = getenv("MD_SPECIES_PE_MASK");
+        if (!(ev && atoi(ev) == 1) && p->force_method != FORCE_FMM && p->force_method != FORCE_IMAGES &&
+            gpu_multi_count() <= 1) {
+            int r = gpu_species_setup(&ctx, ps, p->num_species);
+            if (r < 0) { gpu_ctx_free(&ctx); return -1; }
+            sp_onepass = (r == 0);
+        }
+        if (sp_onepass)
+            printf("species_energy: one FP64 pass over the pairs per energy row gives u_st and the energy line (md-sim-79)\n");
+        else
+            printf("species_energy: %d FP64 potential evaluations per energy row (charge masks; md-sim-79: one pass only "
+                   "with force_method allpairs/ewald on one GPU and 2-4 species)\n", masked_calls_per_row(p, ps));
+    }
+    double t_loop0 = wall_seconds(), t_pot = 0.0;   /* md-sim-79: output cost (docs/SPECIES_ENERGY.txt) */
+    int n_erows = 0;
 
     for (int step = 0; step <= p->num_steps; step++) {
         int stop      = stop_due(p, step);
@@ -853,7 +899,8 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
         int want_mom  = hm_due(p, step) && !skip0;
         int want_gr   = diag_gr_due(p, step) && !skip0;
         int want_vacf = diag_vacf_due(p, step) && !skip0;   /* md-sim-42 */
-        if (want_out || want_dump || want_mom || want_gr || want_vacf) {
+        int want_ent  = en_due(p, step) && !skip0;          /* md-sim-80 */
+        if (want_out || want_dump || want_mom || want_gr || want_vacf || want_ent) {
             if (gpu_download_state(&ctx, ps) != 0) {
                 gpu_ctx_free(&ctx);
                 return -1;
@@ -861,12 +908,20 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
         }
         if (want_out) {
             const int with_e = energy_due(p, step);   /* md-sim-69: energy_interval */
-            double pe = NAN;
-            if (with_e && gpu_compute_potential(&ctx, p->box_length, p->rmin2, p->rmax2,
-                                                p->gamma, &pe) != 0) {
+            double pe = NAN, ust1[16];
+            int one = 0;
+            double tp = wall_seconds();
+            if (with_e && sp_onepass) {
+                int r = gpu_potential_species(&ctx, p->box_length, p->rmin2, p->rmax2, p->gamma, ust1, &pe);
+                if (r < 0) { gpu_ctx_free(&ctx); return -1; }
+                one = (r == 0);
+            }
+            if (with_e && !one && gpu_compute_potential(&ctx, p->box_length, p->rmin2, p->rmax2,
+                                                        p->gamma, &pe) != 0) {
                 gpu_ctx_free(&ctx);
                 return -1;
             }
+            t_pot += wall_seconds() - tp;
             Diag d;
             emit_output(out, p, ps, step, pe, energy0, &d);
             progress(p, step, &d);
@@ -874,10 +929,13 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
                 gpu_ctx_free(&ctx);
                 return -1;
             }
-            if (with_e && diag_output(p, ps, step, pe, gpu_pot_masked, &garg) != 0) {
+            tp = wall_seconds();
+            if (with_e && diag_output(p, ps, step, pe, gpu_pot_masked, &garg, one ? ust1 : NULL) != 0) {
                 gpu_ctx_free(&ctx);
                 return -1;
             }
+            t_pot += wall_seconds() - tp;
+            n_erows += with_e;
             if (p->stress) {   /* md-sim-47 */
                 double W[6];
                 if (gpu_ewald_virial(&ctx, p->rmin2, p->gamma, W) != 0) {
@@ -891,6 +949,10 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
         if (want_vacf) diag_vacf_sample(p, ps);
         if (want_mom) {
             hm_write(p, ps, p->start_step + step);
+        }
+        if (want_ent && en_write(p, ps, p->start_step + step) != 0) {   /* md-sim-80 */
+            gpu_ctx_free(&ctx);
+            return -1;
         }
         if (dump_due(p, step) && write_dumps(p, ps, step) != 0) {
             gpu_ctx_free(&ctx);
@@ -947,6 +1009,12 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
     if (n_steps > 0)
         printf("Stepping only: %.3f ms/step over %d steps (force + integrate; without setup, output steps, files)\n",
                1e3 * t_steps / n_steps, n_steps);
+    {   /* md-sim-79: where the rest of the loop went (wall time, after the steps above) */
+        const double t_rest = wall_seconds() - t_loop0 - t_steps;
+        printf("Outside the steps: %.2f s in the loop; of it potential energy + species_energy %.2f s over %d energy rows "
+               "(%.1f ms per row, FP64), the rest (downloads, CSV, moments, g(r), dumps, thermostat) %.2f s\n",
+               t_rest, t_pot, n_erows, n_erows > 0 ? 1e3 * t_pot / n_erows : 0.0, t_rest - t_pot);
+    }
     if (p->force_method == FORCE_FMM && gpu_fmm_mpi_ranks() > 1) {   /* md-sim-64, md-sim-65 */
         double a[5];
         int c = gpu_fmm_mpi_stats(a);
@@ -1221,6 +1289,11 @@ static int md_main(int argc, char *argv[])
         particle_system_free(&ps);
         return 1;
     }
+    if (en_open(&params, &ps, data_dir, g_append) < 0) {   /* md-sim-80 */
+        fclose(out);
+        particle_system_free(&ps);
+        return 1;
+    }
     if (diag_open(&params, &ps, data_dir, g_append) < 0) {
         fclose(out);
         particle_system_free(&ps);
@@ -1265,6 +1338,7 @@ static int md_main(int argc, char *argv[])
     fclose(out);
     g_out = NULL;
     hm_close();
+    en_close();
     diag_close();
     thermo_close();
     bmom_close();

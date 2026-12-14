@@ -53,7 +53,7 @@ odir = os.path.join("input", "seeds", a.label)
 os.makedirs(odir, exist_ok=True)
 try:
     rng = np.random.default_rng(a.rng)
-except AttributeError:          # numpy < 1.17 (system python3 3.6 on Hangang)
+except AttributeError:          # numpy < 1.17 (system python3 3.6 on a GH200 cluster)
     rng = np.random.RandomState(a.rng)
 names = []
 k = 0

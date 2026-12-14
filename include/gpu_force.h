@@ -43,6 +43,11 @@ int  gpu_make_fixed(GpuCtx *ctx, double box_length);
 int gpu_compute_potential(GpuCtx *ctx, double box_length,
                            double rmin2, double rmax2, double gamma,
                            double *pe_out);
+/* md-sim-79: species_energy u_st (ust[s ns + t], s <= t) and their sum in one FP64 pass over the pairs
+ * (one GPU, all-pairs minimum image or Ewald; after gpu_species_setup). 0 done, 1 not available
+ * (FMM, explicit images, gpu_count > 1: use the masked calls), -1 error. */
+int gpu_potential_species(GpuCtx *ctx, double box_length, double rmin2, double rmax2,
+                          double gamma, double *ust, double *pe_out);
 
 #ifdef __cplusplus
 }

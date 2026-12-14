@@ -249,6 +249,15 @@ typedef struct {
      * kappa (code length units) is set in main after the box is known. */
     double yukawa_kappa;
     double kappa;
+    /* md-sim-80 (docs/ENTROPY.txt): entropy per particle -> <data dir>/entropy.csv
+     *   entropy=on            kinetic (one-particle) entropy of each species from its moments M^{lk}
+     *   entropy_interval=0    every this many steps; 0 = output_interval
+     *   entropy_moments=...   the (l,k) set of the expansion (default M02 M03 M04 M11 M20)
+     *   entropy_pair=on       + two-body excess entropy s2 from g_st(r) (gr_rmax, gr_bins) */
+    int    entropy;
+    int    entropy_interval;
+    char   entropy_moments[256];
+    int    entropy_pair;
     int    gr_count;
     int    gr_steps[32];
     double gr_rmax;

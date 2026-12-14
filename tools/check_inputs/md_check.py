@@ -117,7 +117,8 @@ INT_KEYS = {"num_steps", "output_interval", "energy_interval", "random_seed", "n
             "dump_interval", "start_step", "moment_interval", "ewald_nmax",
             "fmm_p", "fmm_ws", "fmm_level", "fmm_leaf",
             "gr_bins", "thermostat_steps", "thermostat_interval", "thermostat_nhc_chain",
-            "vacf_interval", "vacf_lags", "vacf_start", "posopt_cycles_min", "posopt_cycles_max"}
+            "vacf_interval", "vacf_lags", "vacf_start", "posopt_cycles_min", "posopt_cycles_max",
+            "entropy_interval"}
 FLT_KEYS = {"dt", "box_length", "rmin2", "rmax2", "gamma", "coupling_gamma", "progress_seconds",
             "ewald_tol", "ewald_alpha", "ewald_rc", "rmax_box", "energy_ref",
             "gr_rmax", "legacy_pe_factor", "bfield", "bfield_beta", "bmom_vt", "yukawa_kappa",
@@ -125,7 +126,7 @@ FLT_KEYS = {"dt", "box_length", "rmin2", "rmax2", "gamma", "coupling_gamma", "pr
             "posopt_sample", "posopt_cycle", "posopt_kmax_ratio", "thermostat_tau"}
 STR_KEYS = {"output_file", "init_file", "fortran_pos_file", "fortran_vel_file", "dump_dir",
             "run_root", "run_name", "moments", "wall_limit", "checkpoint_seconds", "gr_steps",
-            "thermostat_nhc_state"}
+            "thermostat_nhc_state", "entropy_moments"}
 ENUM_KEYS = {
     "init_mode": ("random", "file", "fortran_dump"),
     "run_mode": ("conventional", "gamma"),
@@ -139,6 +140,8 @@ ENUM_KEYS = {
     "fmm_level_select": ("tune", "leaf"),
     "fmm_smallbox": ("auto", "image", "fp64"),
     "species_energy": ("on", "off"),                       # md-sim-41 (species diagnostics)
+    "entropy": ("on", "off"),                              # md-sim-80
+    "entropy_pair": ("on", "off"),
     "stress": ("on", "off"),                               # md-sim-47 (stress.csv: kinetic + virial)
     "bmom": ("on", "off"),                                 # md-sim-50 (bmom.csv, docs/BFIELD.txt)
     "legacy_rescale": ("off", "sum", "massweighted"),
@@ -167,7 +170,7 @@ def md_defaults():
         wall_limit="", checkpoint_seconds="", continue_run="off", energy_ref=0.0,
         ewald_tol=1e-6, ewald_alpha=0.0, ewald_rc=0.0, ewald_nmax=0, rmax_box=0.0, yukawa_kappa=0.0,
         fmm_p=8, fmm_ws=2, fmm_level=-1, fmm_leaf=64, fmm_level_select="tune", fmm_smallbox="auto",
-        species_energy="off", stress="off", bmom="off", bfield=0.0, bfield_beta=0.0, bmom_vt=0.0, gr_steps="", gr_rmax=5.0, gr_bins=250, legacy_rescale="off", legacy_pe_factor=2.0,
+        species_energy="off", entropy="off", entropy_pair="on", entropy_interval=0, entropy_moments="M02 M03 M04 M11 M20", stress="off", bmom="off", bfield=0.0, bfield_beta=0.0, bmom_vt=0.0, gr_steps="", gr_rmax=5.0, gr_bins=250, legacy_rescale="off", legacy_pe_factor=2.0,
         thermostat_steps=0, thermostat_interval=10, thermostat_type="rescale", thermostat_tau=1.0,
         thermostat_frame="species", thermostat_nhc_chain=3, thermostat_nhc_state="",
         vacf_interval=0, vacf_lags=200, vacf_start=0, vacf_frame="species",
@@ -244,7 +247,7 @@ def parse_md_input(path, rep):
                 rep.err(f"{loc}: {key}={value} 는 숫자가 아님 -- atof로 {c_atof(value)} 로 읽힘")
             P[key] = c_atof(value)
         elif key in STR_KEYS:
-            lim = 255 if key in ("output_file", "init_file", "dump_dir", "run_root", "moments") else \
+            lim = 255 if key in ("output_file", "init_file", "dump_dir", "run_root", "moments", "entropy_moments") else \
                   127 if key == "run_name" else 511
             if len(value) > lim:
                 rep.err(f"{loc}: {key} 값이 {lim}자를 넘어 잘림")

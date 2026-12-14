@@ -15,11 +15,13 @@ void diag_close(void);
 void diag_sync(void);
 /* U_st by charge masking: U_ss = U(only s charged), U_st = U(s and t) - U_ss - U_tt.
  * Bilinear in the charges, so also the Ewald self / background terms split consistently. */
-int  diag_species_pe(const SimParams *p, ParticleSystem *ps, DiagPotFn pot, void *arg, double *ust);
+int  diag_species_pe(const SimParams *p, ParticleSystem *ps, DiagPotFn pot, void *arg, double *ust, double pe_all);
 int  diag_species_write(const SimParams *p, const ParticleSystem *ps, int gstep, double u_total,
                         const double *ust, double vratio);
 int  diag_gr_due(const SimParams *p, int step);
 int  diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep);
+/* md-sim-80: pair-distance histogram used by g(r) and the pair entropy (diag.c) */
+int  diag_pair_hist(const SimParams *p, const ParticleSystem *ps, double rmax, int nb, double *h, int *cnt);
 /* md-sim-47: stress.csv row (kinetic tensor from ps velocities + the given virial W[6]) */
 int  diag_stress_write(const SimParams *p, const ParticleSystem *ps, int gstep, const double W[6]);
 /* old-code emulation: the K the old code used (per particle) */

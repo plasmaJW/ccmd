@@ -24,6 +24,9 @@ and exits with code 3. A finished run writes status "done" (exit 0); a failure "
 
 Continuing
   ./md_sim_gpu <data dir>/restart.in
+  (md-sim-79 note) num_steps in a continuing input is the number of steps STILL TO RUN after start_step,
+  not the last step: the restart.in md_sim writes already says num_steps=<remaining>. To extend a finished
+  run by hand: start_step=<its last step>, num_steps=<extra steps> (e.g. 21672 and 17857, not 39529).
 continue_run=on reuses the run folder (no name_2), appends to timeseries.csv and the
 moment CSVs without repeating the boundary row (md-sim-49: every cadence -- output,
 moments, VACF, g(r), dumps, thermostat -- follows the GLOBAL step, so the rows land on

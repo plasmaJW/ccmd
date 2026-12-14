@@ -12,7 +12,7 @@ HEADERS = $(wildcard include/*.h)
 
 TARGET = md_sim
 VEL_DIST_TARGET = vel_dist
-SRC = src/main.c src/mpi_layer.c src/particle.c src/init.c src/mode.c src/force_cpu.c src/integrate.c src/moments.c src/energy.c src/io_input.c src/io_output.c src/dump.c src/rundir.c src/hmoments.c src/ewald.c src/fmm_cpu.c src/fmm_lattice.c src/diag.c src/bfield.c src/posopt.c src/thermo.c
+SRC = src/main.c src/mpi_layer.c src/particle.c src/init.c src/mode.c src/force_cpu.c src/integrate.c src/moments.c src/energy.c src/io_input.c src/io_output.c src/dump.c src/rundir.c src/hmoments.c src/ewald.c src/fmm_cpu.c src/fmm_lattice.c src/diag.c src/bfield.c src/posopt.c src/thermo.c src/entropy.c
 OBJ = $(SRC:.c=.o)
 DEP = $(OBJ:.o=.d)
 
@@ -87,7 +87,7 @@ MPI_GTL ?=
 GPU_MPI_LINK = $(if $(MPI_INC),$(if $(MPI_LIB),-L$(MPI_LIB) -Xlinker -rpath -Xlinker $(MPI_LIB)) -lmpi)
 CPU_MPI_LINK = $(GPU_MPI_LINK)
 
-.PHONY: gpu-thermostat-test gpu-posopt-test gpu-yukawa-test mpi-test gpu-mpi-test gpu-multi-test gpu-multi-bench gpu-fmm-phases gpu-main-test-large gpu-scaling-fmm gpu-fmm-chain-test gpu-fmm-test fmm-test fmm-accuracy gpu-chain-test bench-precision emulate-mixed all clean test check-inputs compare-force-methods force-power-diag gpu-ewald-test scenario-rutherford scenario-orbit scenario-relaxation scenarios gpu gpu-test gpu-trajectory gpu-scaling relaxation-compare gpu-main-test
+.PHONY: gpu-entropy-test gpu-thermostat-test gpu-posopt-test gpu-yukawa-test mpi-test gpu-mpi-test gpu-multi-test gpu-multi-bench gpu-fmm-phases gpu-main-test-large gpu-scaling-fmm gpu-fmm-chain-test gpu-fmm-test fmm-test fmm-accuracy gpu-chain-test bench-precision emulate-mixed all clean test check-inputs compare-force-methods force-power-diag gpu-ewald-test scenario-rutherford scenario-orbit scenario-relaxation scenarios gpu gpu-test gpu-trajectory gpu-scaling relaxation-compare gpu-main-test
 
 all: $(TARGET)
 
@@ -120,6 +120,9 @@ test: $(TARGET) $(TEST_TARGET) $(GAMMA_MODE_TEST_TARGET) $(RMAX_TEST_TARGET) $(M
 	./$(EWALD_TEST_TARGET)
 	./$(IMAGES_TEST_TARGET)
 	./$(HERMITE_TEST_TARGET)
+	$(MAKE) --no-print-directory tests/test_entropy && ./tests/test_entropy
+	python3 tools/entropy/entropy_ti.py --selftest
+	sh tests/test_entropy_run.sh ./$(TARGET)
 	sh tests/test_vel_dist.sh
 	./$(GAMMA_MODE_TEST_TARGET)
 	./$(RMAX_TEST_TARGET)
@@ -317,7 +320,7 @@ check-inputs:
 clean:
 	rm -f $(BENCH_PREC_TARGET) $(EMULATE_MIXED_TARGET) tests/test_input_strict tests/nhc_ness tests/test_fmm_expansions tests/test_fmm tests/fmm_accuracy tests/emulate_fmm_gpu tests/compare_fmm_gpu tests/bench_scaling tests/bench_level
 	rm -f tests/bench_multi_gpu tests/bench_fmm_phases vel_dist tests/test_hermite tests/test_ewald tests/test_images tests/compare_force_methods tests/force_power_diag $(GPU_EWALD_TEST_TARGET)
-	rm -f $(MPI_TARGET) $(GPU_MPI_TARGET)
+	rm -f $(MPI_TARGET) $(GPU_MPI_TARGET) tests/test_entropy
 	rm -f $(GPU_MAIN_TARGET) $(GPU_TEST_TARGET) $(GPU_TRAJ_TARGET) $(GPU_SCALE_TARGET) $(RELAX_CMP_TARGET)
 	rm -f $(OBJ) $(DEP) $(TARGET) $(TEST_TARGET) $(GAMMA_MODE_TEST_TARGET) $(RMAX_TEST_TARGET) $(MULTISPECIES_TEST_TARGET) $(FORTRAN_RT_TARGET) $(RUTHERFORD_TARGET) $(ORBIT_TARGET) $(RELAX_TARGET)
 	rm -f tests/*.d tests/test_yukawa tests/test_mpi_exchange tests/bench_mpi_bw
@@ -370,6 +373,10 @@ gpu-fmm-test: tests/compare_fmm_gpu
 gpu-yukawa-test: $(TARGET) $(GPU_MAIN_TARGET)
 	sh tests/test_yukawa_run.sh ./$(TARGET) ./$(GPU_MAIN_TARGET)
 
+# md-sim-79: species_energy in one pass on the GPU == masked calls == CPU; output cost of both
+gpu-species-pe-test: $(TARGET) $(GPU_MAIN_TARGET)
+	sh tests/test_species_pe_gpu.sh ./$(TARGET) ./$(GPU_MAIN_TARGET)
+
 gpu-posopt-test: $(GPU_MAIN_TARGET)
 	sh tests/test_posopt.sh ./$(GPU_MAIN_TARGET)
 
@@ -404,3 +411,9 @@ gpu-scaling-fmm: tests/bench_scaling
 # CPU vs GPU FMM backends at N = 32768 (the N = 1024 checks fill only a few GPU blocks)
 gpu-main-test-large: $(TARGET) $(GPU_MAIN_TARGET)
 	sh tests/compare_backends.sh input/params_backend_check_fmm_large.in
+
+# md-sim-80: entropy diagnostics (docs/ENTROPY.txt)
+tests/test_entropy: tests/test_entropy.c src/entropy.c src/hmoments.c src/diag.c src/particle.c $(HEADERS)
+	$(CC) $(CFLAGS) -o $@ tests/test_entropy.c src/entropy.c src/hmoments.c src/diag.c src/particle.c $(LDFLAGS)
+gpu-entropy-test: $(GPU_MAIN_TARGET) $(TARGET)
+	BACKEND=gpu sh tests/test_entropy_run.sh ./$(GPU_MAIN_TARGET) ./$(TARGET)

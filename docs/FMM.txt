@@ -238,7 +238,7 @@ md-sim-69: M2L of all levels in one launch
 Up to md-sim-68 every level was one k_m2l launch: the interaction-list sum and the parent's L2L
 (fmmg_m2l_finish), so the launches ran one after another. An upper level has few cells (8, 64, 512) and
 cost at least the latency of one block (~2 ms on GH200) while most SMs idled. Fit to the GH200 stage
-timings (job 1275696, 1-4 GPUs): M2L ms = ~7-11 ms + 5.5 us x target cells per GPU. At N 1e6 level 4 on
+timings (1-4 GPUs): M2L ms = ~7-11 ms + 5.5 us x target cells per GPU. At N 1e6 level 4 on
 4 GPUs that fixed part was more than half of the M2L column (12.1 ms of which ~6.6 fixed); at N 4e4
 (level 3, the research runs) the M2L column is 7.2 of 9.1 ms per force call on one GH200.
 Now: k_m2l_all runs the interaction sums of every level (upper levels first in block order) and stores

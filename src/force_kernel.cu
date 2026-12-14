@@ -418,6 +418,119 @@ __global__ void potential_kernel(const double * __restrict__ pos_x,
     }
 }
 
+/* md-sim-79: species_energy in one pass. As potential_kernel (minimum image, no explicit images), but
+ * thread i keeps one FP64 sum per species of the partner j and stores half of each:
+ * pe_sp[t n + i] = 1/2 sum_{j of species t} V(r_ij). The same pair function, so u_st is the masked
+ * result up to the order of the additions. */
+template <int YUK, int NS>
+__global__ void potential_species_kernel(const double * __restrict__ pos_x,
+                                         const double * __restrict__ pos_y,
+                                         const double * __restrict__ pos_z,
+                                         const double * __restrict__ charge,
+                                         const int * __restrict__ sp,
+                                         double * __restrict__ pe_sp,
+                                         int n, double box_length,
+                                         double rmin2, double rmax2, double gamma,
+                                         double inv_rmax, double kappa)
+{
+    extern __shared__ double shared[];
+    double *s_x = shared;
+    double *s_y = shared + blockDim.x;
+    double *s_z = shared + 2 * blockDim.x;
+    double *s_q = shared + 3 * blockDim.x;
+    int *s_t = (int *)(shared + 4 * blockDim.x);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double xi = 0.0, yi = 0.0, zi = 0.0, qi = 0.0;
+    if (i < n) { xi = pos_x[i]; yi = pos_y[i]; zi = pos_z[i]; qi = charge[i]; }
+    double u[NS];
+#pragma unroll
+    for (int t = 0; t < NS; t++) u[t] = 0.0;
+    for (int tile = 0; tile * blockDim.x < n; tile++) {
+        int jl = tile * blockDim.x + threadIdx.x;
+        if (jl < n) {
+            s_x[threadIdx.x] = pos_x[jl]; s_y[threadIdx.x] = pos_y[jl]; s_z[threadIdx.x] = pos_z[jl];
+            s_q[threadIdx.x] = charge[jl]; s_t[threadIdx.x] = sp[jl];
+        }
+        __syncthreads();
+        int tend = n - tile * (int)blockDim.x;
+        if (tend > (int)blockDim.x) tend = blockDim.x;
+        for (int k = 0; k < tend; k++) {
+            int j = tile * blockDim.x + k;
+            if (j == i) continue;
+            double dx = md_min_image(xi - s_x[k], box_length);
+            double dy = md_min_image(yi - s_y[k], box_length);
+            double dz = md_min_image(zi - s_z[k], box_length);
+            double r2 = dx * dx + dy * dy + dz * dz;
+            if (r2 > rmax2) continue;
+            double coeff = gamma * qi * s_q[k], v;
+            if (YUK) v = md_yukawa_potential(r2, rmin2, kappa, coeff, coeff * exp(-kappa / inv_rmax) * inv_rmax);
+            else     v = md_softcore_potential(r2, rmin2, coeff, coeff * inv_rmax);
+            const int tj = s_t[k];
+#pragma unroll
+            for (int t = 0; t < NS; t++) if (tj == t) u[t] += v;
+        }
+        __syncthreads();
+    }
+    if (i < n) {
+#pragma unroll
+        for (int t = 0; t < NS; t++) pe_sp[(size_t)t * n + i] = 0.5 * u[t];
+    }
+}
+
+template <int YUK>
+static void launch_potential_species(GpuCtx *ctx, int grid, int block, size_t shmem, double box_length,
+                                     double rmin2, double rmax2, double gamma, double inv_rmax)
+{
+    const double k = g_kappa;
+    switch (ctx->sp_ns) {
+    case 2: potential_species_kernel<YUK, 2><<<grid, block, shmem>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z,
+                ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, ctx->n, box_length, rmin2, rmax2, gamma, inv_rmax, k); break;
+    case 3: potential_species_kernel<YUK, 3><<<grid, block, shmem>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z,
+                ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, ctx->n, box_length, rmin2, rmax2, gamma, inv_rmax, k); break;
+    default: potential_species_kernel<YUK, 4><<<grid, block, shmem>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z,
+                ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, ctx->n, box_length, rmin2, rmax2, gamma, inv_rmax, k); break;
+    }
+}
+
+/* md-sim-79: u_st (ust[s ns + t], s <= t, pairs counted once, constant terms included) and their sum
+ * pe_out in one pass over the pairs, for one GPU with all-pairs (minimum image) or Ewald.
+ * 0 = done; 1 = not available here (FMM, explicit images, gpu_count > 1, no gpu_species_setup):
+ * the caller uses the masked calls; -1 = CUDA error. */
+extern "C" int gpu_ewald_potential_species(GpuCtx *ctx, double rmin2, double gamma, double *ust, double *pe_out);
+extern "C" int gpu_potential_species(GpuCtx *ctx, double box_length, double rmin2, double rmax2,
+                                     double gamma, double *ust, double *pe_out)
+{
+    const int ns = ctx->sp_ns;
+    if (ns < 2 || !ctx->d_sp) return 1;
+    if (gpu_fmm_active() || gpu_multi_count() > 1) return 1;
+    if (gpu_ewald_active()) return gpu_ewald_potential_species(ctx, rmin2, gamma, ust, pe_out);
+    if (g_image_shells > 0) return 1;
+    int block = ctx->block_size, grid = (ctx->n + block - 1) / block;
+    size_t shmem = 4 * (size_t)block * sizeof(double) + (size_t)block * sizeof(int);
+    double inv_rmax = 1.0 / sqrt(rmax2);
+    if (g_kappa > 0.0) launch_potential_species<1>(ctx, grid, block, shmem, box_length, rmin2, rmax2, gamma, inv_rmax);
+    else               launch_potential_species<0>(ctx, grid, block, shmem, box_length, rmin2, rmax2, gamma, inv_rmax);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "potential_species_kernel launch failed: %s\n", cudaGetErrorString(err));
+        return -1;
+    }
+    double A[16];
+    if (gpu_species_reduce(ctx, A) != 0) return -1;
+    double bg = g_kappa > 0.0 ? md_yukawa_background(g_kappa, box_length * box_length * box_length) : 0.0;
+    double tot = 0.0;
+    for (int s = 0; s < ns; s++)
+        for (int t = s; t < ns; t++) {
+            double u = (s == t) ? A[s * ns + s] : A[s * ns + t] + A[t * ns + s];
+            if (g_kappa > 0.0)   /* md-sim-71 background, split as gamma (sum_s Q_s)^2 bg */
+                u += (s == t ? 1.0 : 2.0) * gamma * ctx->sp_q[s] * ctx->sp_q[t] * bg;
+            ust[s * ns + t] = u;
+            tot += u;
+        }
+    *pe_out = tot;
+    return 0;
+}
+
 extern "C" int gpu_compute_potential(GpuCtx *ctx, double box_length,
                                       double rmin2, double rmax2, double gamma,
                                       double *pe_out)

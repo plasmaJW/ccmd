@@ -19,15 +19,16 @@ measured as a reference for kinetic theory.
 
 - Language: C and CUDA C. CPU reference backend; one or several NVIDIA GPUs
   (RTX 4090, GH200), optionally over MPI.
-- Version: 78 (the development series is numbered md-sim-NN; "CCMD version 78"
-  is md-sim-78).
+- Version: 81 (the development series is numbered md-sim-NN; "CCMD version 81"
+  is md-sim-81). Changes since version 78: `CHANGES.md`.
 - Lineage: CCMD is a successor of the CUDA Fortran MD code used in
   J. Jo *et al.*, Phys. Plasmas **32**, 053902 (2025); it keeps that code's
   units (gamma mode), initialization and moment definitions, rewritten in CUDA C.
 - Authors: see `AUTHORS` and "Contributors" below. License: GNU General Public License v3.0 or later
   (`LICENSE`, `NOTICE`).
 - Citation: see `CITATION.cff`. All versions: doi:10.5281/zenodo.24591545;
-  version 78: doi:10.5281/zenodo.24591546.
+  version 78: doi:10.5281/zenodo.24591546 (each later release has its own
+  version DOI on Zenodo).
 - Documentation: `docs/*.txt` (mostly in Korean).
 
 ## Contributors
@@ -51,7 +52,7 @@ velocity Verlet integration.
 (RTX 4090, GH200), several species, three periodic force methods (Ewald, FMM,
 explicit images) plus the minimum-image all-pairs of the old Fortran code,
 FP64 or mixed precision, chained/checkpointed runs for batch systems, a uniform magnetic field along z (md-sim-50, docs/BFIELD.txt), and in-run
-diagnostics (moments, species energy, g(r), VACF, stress tensor, gyrotropic moments). Research
+diagnostics (moments, species energy, g(r), VACF, stress tensor, gyrotropic moments, entropy (md-sim-80)). Research
 runs with N >= 3e4 use FMM ws=2 p=8 mixed (M4 validation against Ewald). Multi-GPU (one run over several GPUs of a node, `gpu_count`,
 docs/MULTI_GPU.txt): replicated all-pairs (md-sim-55) and FMM (md-sim-58), byte-identical to one GPU.
 Open items: "Next steps" at the end of this file.
@@ -162,7 +163,7 @@ FMM expansions and the CPU emulation of the GPU FMM kernels, strict input
 parsing) and run tests (backends, chained and node-failure continuation,
 species energy, VACF, units, run tools, stress, magnetic field). Each prints PASS or
 FAIL. GPU checks: `make gpu-main-test`, `make gpu-chain-test`,
-`make gpu-fmm-test`, `make gpu-fmm-chain-test`. MPI checks
+`make gpu-fmm-test`, `make gpu-fmm-chain-test`, `make gpu-entropy-test` (md-sim-80). MPI checks
 (md-sim-64): `make mpi-test` (CPU, needs mpirun), `make gpu-mpi-test NP=2 G=1`.
 
 ## Validation scenarios
@@ -367,6 +368,17 @@ w = v (`total`, the Fortran convention). Groups: each species, plus `all` when
 all masses are equal. Definitions, component order and the relation to the
 Fortran output: `include/hermite.h`, `docs/MOMENTS_AND_VEL_DIST.txt`.
 
+## Entropy (md-sim-80)
+
+`entropy=on` writes `entropy.csv` (per particle, units of k_B) every `entropy_interval` steps (0 =
+`output_interval`): the kinetic (one-particle) entropy of each species, s_M + ds, with the Maxwell part
+s_M = -ln n + 3/2 ln(pi vT^2) + 3/2 and the non-Maxwell part ds from the Grad expansion over
+`entropy_moments` (default `M02 M03 M04 M11 M20`), corrected for the sampling bias; and, with
+`entropy_pair=on` (default), the two-body entropy s2 from the pair histogram g_st(r) (`gr_rmax`, `gr_bins`),
+corrected for counting noise. `s_total = s_kin + s2`. The trajectory is unchanged. Equilibrium excess entropy
+s_ex(Gamma) by thermodynamic integration over runs at several Gamma: `tools/entropy/entropy_ti.py`.
+Formulas, noise, cost (pair part about 2 s per row at N 1e5 on one CPU core) and an OCP check: docs/ENTROPY.txt.
+
 ## Strict input parsing (md-sim-31)
 
 `md_sim` refuses to start when the input file has any error: an unknown key
@@ -423,7 +435,10 @@ left no final state). For node failures see `checkpoint_seconds` in
 docs/CHAIN_RUNS.txt.
 
 Diagnostics for the temperature-relaxation checks (md-sim-41, all off by default):
-`species_energy=on` (per-species kinetic and pair potential energy by charge masking),
+`species_energy=on` (per-species kinetic and pair potential energy by charge masking;
+md-sim-79: on one GPU with allpairs/ewald and 2-4 species in one FP64 pass over the pairs, otherwise one
+masked evaluation fewer for two species; the output potential is FP64 and on an RTX 4090 costs far more than
+a mixed step -- see "cost" in docs/SPECIES_ENERGY.txt and `energy_interval`),
 `gr_steps=` (g_st(r)), `thermostat_steps=` (per-species thermostat before NVE: `thermostat_type=`
 rescale (default), andersen, langevin or nhc since md-sim-76, docs/THERMOSTAT.txt),
 (md-sim-77: an OCP random start keeps a long-wavelength plasma oscillation under rescale/nhc --

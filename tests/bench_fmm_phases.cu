@@ -38,7 +38,7 @@
  * forces of the two P2M kernels are apart. md-sim-59: the criterion is max|dF| / max|F| <= 1e-14, not
  * bit identity. Same formulas and summation order, but the compiler may contract a * b + c into an FMA
  * differently in the two kernels: on sm_89 (4090) the forces came out bit-identical, on sm_90 (GH200,
- * GH200 job 1274138) they differ by 7e-19 .. 1.2e-17 of max|F| (last bits of the multipoles; the FMM
+ * GH200) they differ by 7e-19 .. 1.2e-17 of max|F| (last bits of the multipoles; the FMM
  * itself is accurate to ~3e-7). The multi-GPU check below stays bit for bit (same kernels everywhere).
  */
 #include <stdio.h>

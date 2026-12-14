@@ -1,0 +1,41 @@
+# ============================================================
+#  vel_dist example:  ./vel_dist tools/vel_dist/vel_dist_example.in
+#  (build: make vel_dist)
+# ============================================================
+# Target f = f_M [1 + sum (1/sigma_k^l) M^lk . P^l(s) L_k^(l+1/2)(s^2)],
+# s = (v - drift)/vT. Moment conventions: include/hermite.h.
+
+output=vel.csv                 # Fortran DumpWrite velocity format, ids 1..N
+# report=vel.csv.report.txt    # default: <output>.report.txt
+seed=268005687
+tries=4                        # keep the best of 4 draws (seed, seed+1, ...)
+correct_iter=4                 # remove the clipping bias with up to 4 pilot iterations
+pilot=400000                   # pilot sample size per iteration
+fix_low_moments=on             # flow, T and M20 exact (affine map)
+smax=5.0                       # truncation |s| <= smax (Maxwellian mass beyond 5: ~1e-10)
+grid=64                        # grid for the bound search of f/f_M
+check_kmax=3                   # report moments with k <= 3, l <= 3
+
+num_species=2
+
+# thermal speed: either species<k>_vT directly, or temperature + mass with
+#   temperature_convention=physical : vT = sqrt(2T/m)  (Fortran-printed T,
+#                                     md-sim conventional mode)
+#   temperature_convention=gamma    : vT = sqrt(T/m)   (md-sim gamma-mode T)
+temperature_convention=physical
+
+species0_count=20480
+species0_mass=1.0
+species0_temperature=1.0       # physical T=1, m=1 -> vT = sqrt(2), as the Fortran code
+species0_drift=0,0,0
+# l=0: one number. l=1: x,y,z. l=2,3: comp:value list, unlisted comps = 0,
+# tensors must be traceless (xx+yy+zz=0; xxx+xyy+xzz=0, ...)
+species0_M20=xx:0.1, zz:-0.1
+species0_M30=xxx:0.2, xyy:-0.2
+
+species1_count=20480
+species1_mass=1.0
+species1_temperature=1.0
+species1_M02=0.2
+species1_M11=0.22,0,0
+species1_M12=0,0,0.1

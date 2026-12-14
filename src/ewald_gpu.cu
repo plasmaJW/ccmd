@@ -25,6 +25,9 @@ typedef struct {
     int nvir;                              /* particles the virial buffers hold */
     double *d_vir, *h_vir;                 /* [6 n] per-particle virial (half of each pair) */
     double *h_kx, *h_ky, *h_kz;            /* host k vectors for the k-space virial */
+    int nsp;                               /* md-sim-79: species of the buffers below (0 = none yet) */
+    double *d_sre_sp, *d_sim_sp;           /* [nsp nk] per-species structure factor */
+    double *h_sre_sp, *h_sim_sp;
 } GpuEwald;
 
 static GpuEwald g = {0};
@@ -161,6 +164,98 @@ __global__ void ewald_real_pot_kernel(const double * __restrict__ pos_x,
         __syncthreads();
     }
     if (i < n) pe[i] = 0.5 * u;
+}
+
+/* md-sim-79: real-space potential split by the species of the partner (as potential_species_kernel). */
+template <int YUK, int NS>
+__global__ void ewald_real_pot_species_kernel(const double * __restrict__ pos_x,
+                                              const double * __restrict__ pos_y,
+                                              const double * __restrict__ pos_z,
+                                              const double * __restrict__ charge,
+                                              const int * __restrict__ sp,
+                                              double * __restrict__ pe_sp,
+                                              int n, double L, double rc2, double rmin2,
+                                              double alpha, double gamma, double kappa)
+{
+    extern __shared__ double sh[];
+    double *s_x = sh, *s_y = sh + blockDim.x, *s_z = sh + 2 * blockDim.x, *s_q = sh + 3 * blockDim.x;
+    int *s_t = (int *)(sh + 4 * blockDim.x);
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double xi = 0.0, yi = 0.0, zi = 0.0, qi = 0.0;
+    if (i < n) { xi = pos_x[i]; yi = pos_y[i]; zi = pos_z[i]; qi = charge[i]; }
+    double u[NS];
+#pragma unroll
+    for (int t = 0; t < NS; t++) u[t] = 0.0;
+    for (int tile = 0; tile * blockDim.x < n; tile++) {
+        int jl = tile * blockDim.x + threadIdx.x;
+        if (jl < n) { s_x[threadIdx.x] = pos_x[jl]; s_y[threadIdx.x] = pos_y[jl]; s_z[threadIdx.x] = pos_z[jl];
+                      s_q[threadIdx.x] = charge[jl]; s_t[threadIdx.x] = sp[jl]; }
+        __syncthreads();
+        int tend = min((int)blockDim.x, n - tile * (int)blockDim.x);
+        for (int k = 0; k < tend; k++) {
+            int j = tile * blockDim.x + k;
+            if (j == i) continue;
+            double dx = md_min_image(xi - s_x[k], L);
+            double dy = md_min_image(yi - s_y[k], L);
+            double dz = md_min_image(zi - s_z[k], L);
+            double r2 = dx * dx + dy * dy + dz * dz;
+            if (r2 >= rc2 || r2 == 0.0) continue;
+            double v = YUK ? md_yukawa_ewald_real_potential(r2, rmin2, alpha, kappa, gamma * qi * s_q[k])
+                           : md_ewald_real_potential(r2, rmin2, alpha, gamma * qi * s_q[k]);
+            const int tj = s_t[k];
+#pragma unroll
+            for (int t = 0; t < NS; t++) if (tj == t) u[t] += v;
+        }
+        __syncthreads();
+    }
+    if (i < n) {
+#pragma unroll
+        for (int t = 0; t < NS; t++) pe_sp[(size_t)t * n + i] = 0.5 * u[t];
+    }
+}
+
+/* md-sim-79: structure factor per species, S_t(k) = sum_{i of species t} Z_i exp(i k.r_i), as ewald_sk_kernel */
+template <int NS>
+__global__ void ewald_sk_species_kernel(const double * __restrict__ pos_x,
+                                        const double * __restrict__ pos_y,
+                                        const double * __restrict__ pos_z,
+                                        const double * __restrict__ charge,
+                                        const int * __restrict__ sp, int n,
+                                        const double * __restrict__ kx,
+                                        const double * __restrict__ ky,
+                                        const double * __restrict__ kz, int nk,
+                                        double * __restrict__ sre, double * __restrict__ sim)
+{
+    __shared__ double r_re[NS][SK_THREADS], r_im[NS][SK_THREADS];
+    for (int k = blockIdx.x; k < nk; k += gridDim.x) {
+        double a = kx[k], b = ky[k], c = kz[k];
+        double cre[NS], cim[NS];
+#pragma unroll
+        for (int t = 0; t < NS; t++) { cre[t] = 0.0; cim[t] = 0.0; }
+        for (int i = threadIdx.x; i < n; i += SK_THREADS) {
+            double s, co;
+            sincos(a * pos_x[i] + b * pos_y[i] + c * pos_z[i], &s, &co);
+            const int ti = sp[i];
+            const double q = charge[i];
+#pragma unroll
+            for (int t = 0; t < NS; t++) if (ti == t) { cre[t] += q * co; cim[t] += q * s; }
+        }
+#pragma unroll
+        for (int t = 0; t < NS; t++) { r_re[t][threadIdx.x] = cre[t]; r_im[t][threadIdx.x] = cim[t]; }
+        __syncthreads();
+        for (int w = SK_THREADS / 2; w > 0; w >>= 1) {
+            if (threadIdx.x < w) {
+#pragma unroll
+                for (int t = 0; t < NS; t++) { r_re[t][threadIdx.x] += r_re[t][threadIdx.x + w]; r_im[t][threadIdx.x] += r_im[t][threadIdx.x + w]; }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int t = 0; t < NS; t++) { sre[(size_t)t * nk + k] = r_re[t][0]; sim[(size_t)t * nk + k] = r_im[t][0]; }
+        }
+        __syncthreads();
+    }
 }
 
 /* md-sim-47: real-space virial, half of each pair on each particle:
@@ -332,6 +427,8 @@ extern "C" void gpu_ewald_free(void)
 {
     if (g.d_kx) { cudaFree(g.d_kx); cudaFree(g.d_ky); cudaFree(g.d_kz); cudaFree(g.d_kfac); cudaFree(g.d_sre); cudaFree(g.d_sim); }
     if (g.d_vir) cudaFree(g.d_vir);
+    if (g.d_sre_sp) { cudaFree(g.d_sre_sp); cudaFree(g.d_sim_sp); }   /* md-sim-79 */
+    free(g.h_sre_sp); free(g.h_sim_sp);
     free(g.h_kfac); free(g.h_sre); free(g.h_sim); free(g.h_vir); free(g.h_kx); free(g.h_ky); free(g.h_kz);
     GpuEwald z = {0};
     g = z;
@@ -409,6 +506,70 @@ extern "C" int gpu_ewald_potential(GpuCtx *ctx, double rmin2, double gamma, doub
         e_bg = gamma * g.qsum * g.qsum * md_yukawa_k0_background(g.alpha, g.kappa, g.V);
     }
     *pe_out = e_real + e_k + e_self + e_bg;
+    return 0;
+}
+
+/* md-sim-79: species_energy in one pass (include/gpu_force.h gpu_potential_species): real space split by
+ * the partner's species, S_t(k) per species, and the constant terms per species:
+ *   k space  u_st += (s == t ? 1 : 2) 1/2 gamma sum_k kfac_k (Re S_s Re S_t + Im S_s Im S_t)
+ *   self     u_ss += self term of sum_{i of s} Z_i^2
+ *   background u_st += (s == t ? 1 : 2) x the background term with Q^2 -> Q_s Q_t
+ * (the same split the masked calls give). Buffers on the first call (nk is fixed for the run). */
+extern "C" int gpu_species_reduce(GpuCtx *ctx, double *A);
+extern "C" int gpu_ewald_potential_species(GpuCtx *ctx, double rmin2, double gamma, double *ust, double *pe_out)
+{
+    const int ns = ctx->sp_ns, n = ctx->n;
+    if (ns < 2 || ns > 4 || !ctx->d_sp) return 1;
+    if (g.nsp != ns) {
+        if (g.d_sre_sp) { cudaFree(g.d_sre_sp); cudaFree(g.d_sim_sp); }
+        free(g.h_sre_sp); free(g.h_sim_sp);
+        size_t b = (size_t)ns * g.nk * sizeof(double);
+        CK(cudaMalloc(&g.d_sre_sp, b)); CK(cudaMalloc(&g.d_sim_sp, b));
+        g.h_sre_sp = (double *)malloc(b); g.h_sim_sp = (double *)malloc(b);
+        if (!g.h_sre_sp || !g.h_sim_sp) { fprintf(stderr, "gpu_ewald_potential_species: host allocation failed\n"); return -1; }
+        g.nsp = ns;
+    }
+    int block = ctx->block_size, grid = (n + block - 1) / block;
+    size_t shmem = 4 * (size_t)block * sizeof(double) + (size_t)block * sizeof(int);
+#define RPS(Y, S) ewald_real_pot_species_kernel<Y, S><<<grid, block, shmem>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, \
+        ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, n, g.L, g.rc2, rmin2, g.alpha, gamma, g.kappa)
+    if (g.kappa > 0.0) { if (ns == 2) RPS(1, 2); else if (ns == 3) RPS(1, 3); else RPS(1, 4); }
+    else               { if (ns == 2) RPS(0, 2); else if (ns == 3) RPS(0, 3); else RPS(0, 4); }
+#undef RPS
+    CK(cudaGetLastError());
+    int kgrid = g.nk < 65535 ? g.nk : 65535;
+#define SKS(S) ewald_sk_species_kernel<S><<<kgrid, SK_THREADS>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge, \
+        ctx->d_sp, n, g.d_kx, g.d_ky, g.d_kz, g.nk, g.d_sre_sp, g.d_sim_sp)
+    if (ns == 2) SKS(2); else if (ns == 3) SKS(3); else SKS(4);
+#undef SKS
+    CK(cudaGetLastError());
+    double A[16];
+    if (gpu_species_reduce(ctx, A) != 0) return -1;
+    size_t b = (size_t)ns * g.nk * sizeof(double);
+    CK(cudaMemcpy(g.h_sre_sp, g.d_sre_sp, b, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(g.h_sim_sp, g.d_sim_sp, b, cudaMemcpyDeviceToHost));
+    double tot = 0.0;
+    for (int s = 0; s < ns; s++)
+        for (int t = s; t < ns; t++) {
+            const double w = (s == t) ? 1.0 : 2.0;
+            double u = (s == t) ? A[s * ns + s] : A[s * ns + t] + A[t * ns + s];
+            const double *rs = g.h_sre_sp + (size_t)s * g.nk, *is = g.h_sim_sp + (size_t)s * g.nk;
+            const double *rt = g.h_sre_sp + (size_t)t * g.nk, *it = g.h_sim_sp + (size_t)t * g.nk;
+            double ek = 0.0;
+            for (int k = 0; k < g.nk; k++) ek += 0.5 * gamma * g.h_kfac[k] * (rs[k] * rt[k] + is[k] * it[k]);
+            u += w * ek;
+            const double qq = ctx->sp_q[s] * ctx->sp_q[t];
+            if (g.kappa > 0.0) {   /* as gpu_ewald_potential (md-sim-71) */
+                if (s == t) u += gamma * ctx->sp_q2[s] * md_yukawa_self(g.alpha, g.kappa);
+                u += w * gamma * qq * md_yukawa_k0_background(g.alpha, g.kappa, g.V);
+            } else {
+                if (s == t) u += -gamma * g.alpha / sqrt(M_PI) * ctx->sp_q2[s];
+                u += w * (-gamma * M_PI * qq / (2.0 * g.V * g.alpha * g.alpha));
+            }
+            ust[s * ns + t] = u;
+            tot += u;
+        }
+    *pe_out = tot;
     return 0;
 }
 

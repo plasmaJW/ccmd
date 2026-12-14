@@ -14,7 +14,7 @@ shift) 이다. 구 Fortran 코드 (MD6(1) = 44 개 온도 relaxation 실험의 �
                       에너지 단위는 timeseries 의 T 와 같은 단위 (gamma mode: T0): Maxwell 종이면 k_s = 1.5 T_s,
                       u/T 가 OCP 문헌의 과잉에너지. u_st 는 전하를 가린 퍼텐셜로 계산 (U_ss = 종 s 만 대전,
                       U_st = U(s,t) - U_ss - U_tt); Ewald/FMM 의 자기/배경 항까지 쌍선형이라 그대로 나뉜다.
-                      출력 step 마다 퍼텐셜을 3 번 더 계산 (2 종).
+                      출력 step 마다 퍼텐셜을 3 번 더 계산 (2 종). md-sim-79 부터: 아래 "비용" 절.
   gr_steps=0,500,-1   이 GLOBAL step 들에서 g_st(r) -> <data>/gr_step<10자리>.dat (r, g_00, g_01, g_11), -1 = 마지막 step.
   gr_rmax=5 gr_bins=250   r 범위 (r0 단위, L/2 이하), bin 수.
   thermostat_steps=N thermostat_interval=10
@@ -33,6 +33,40 @@ md-sim-41 에서 더한 것:
     g(r) .dat 는 같은 이름으로 다시 쓰인다.
   - 시험: tests/test_species_energy.sh (make test: CPU Ewald; make gpu-chain-test: GPU Ewald, GPU FMM mixed).
     u_00 + u_01 + u_11 = u_total (CPU Ewald 3.9e-11, CPU FMM 4.9e-11), g(r) 파일 수.
+
+비용 (md-sim-79, 2026-11-25)
+  관측 (4090, N 81920 두 종, output_interval 16, md-sim-76): 출력 한 번에 Coulomb FMM mixed 약 0.9 s,
+  Yukawa allpairs mixed 약 5.4 s, Yukawa Ewald mixed 약 12.8 s. stepping 만은 17.5, 36.0, 57.9 ms/step.
+  원인 (코드에서 확인):
+    1. 에너지 줄과 species_energy 의 퍼텐셜은 force_method 와 pair_precision 에 관계없이 FP64 로 계산한다
+       (potential_kernel, ewald_real_pot_kernel, FMM 의 energy pass). stepping 의 힘은 mixed (FP32 짝 계산) 다.
+       RTX 4090 의 FP64 처리량은 FP32 의 1/64 다. 그래서 퍼텐셜 한 번이 힘 한 번보다 훨씬 비싸다.
+       Yukawa 는 짝마다 FP64 exp (Ewald 는 erfc 둘과 exp) 가 더해진다.
+    2. md-sim-78 까지 species_energy (2 종) 는 출력 줄마다 퍼텐셜을 4 번 계산했다: 에너지 줄 1 번, 종 0 만 대전,
+       종 1 만 대전, 두 종 다 대전 (= 에너지 줄과 같은 계산). N^2 쌍 계산이 4 번이다.
+       (예상 비용과의 대조, 추정: allpairs 1 번 약 1.35 s = 6.7e9 쌍 x 약 260 FP64 연산 / 1.3 TFLOPS.)
+  md-sim-79 에서 바꾼 것:
+    (a) 모든 force_method, CPU 와 GPU: 마스크가 모든 입자를 덮는 종 쌍 (2 종이면 (0,1)) 은 에너지 줄의 값을 그대로
+        쓴다. 같은 전하로 같은 함수를 부르던 것이므로 결과가 bit 단위로 같다 (CPU allpairs/Ewald/FMM 에서 확인).
+        2 종: 4 번 -> 3 번. 3 종: 7 번 그대로.
+    (b) GPU, force_method allpairs (최소 영상) 또는 ewald, GPU 1 장, 2-4 종: 한 번의 FP64 짝 계산에서 입자 i 가
+        상대 j 의 종별로 따로 더한다 (pe_sp[t n + i]). Ewald 는 S_t(k) 도 종별로 한 번에 모은다. 자기 항과 배경 항은
+        종별 전하 합 Q_s, sum Z^2 로 나눈다. 에너지 줄은 u_st 의 합이다. 출력 줄마다 퍼텐셜 1 번 (2 종 4 -> 1).
+        같은 짝 함수라서 마스크 결과와 더하는 순서만 다르다 (~1e-15).
+        FMM, gpu_count > 1, force_method=images 는 (a) 의 마스크 계산을 쓴다.
+        시작에 어느 쪽인지 한 줄을 쓴다 ("species_energy: one FP64 pass ..." 또는 "... N FP64 potential evaluations
+        per energy row ..."). 환경변수 MD_SPECIES_PE_MASK=1 이면 (b) 를 끈다 (시험·비교용).
+    (c) GPU 런 끝에 "Outside the steps: ... s; of it potential energy + species_energy ... s over n energy rows
+        (... ms per row, FP64), the rest ... s" 를 쓴다. 출력 비용을 런마다 볼 수 있다.
+  예상 (추정, GPU 시험으로 확인할 것): Yukawa allpairs 약 5.4 -> 1.4 s, Ewald 약 12.8 -> 3.2 s, Coulomb FMM 약 0.9 ->
+    0.7 s (출력 한 번). 
+  더 줄이려면 energy_interval (md-sim-69) 을 쓴다: 퍼텐셜 (energy, energy_health, species_energy) 은 energy_interval
+    step 마다만 계산하고, 다른 출력 줄 (timeseries 의 T_species<k>, 흐름) 은 output_interval 마다 그대로 쓴다.
+    energy_interval 은 output_interval 의 배수여야 한다.
+    주의: timeseries.csv 의 T_species<k> 는 %.6e (7 자리) 다. species_energy.csv 의 k_s 는 %.10e 다.
+  시험: make gpu-species-pe-test (tests/test_species_pe_gpu.sh; 2, 3 종; allpairs/ewald; Coulomb/Yukawa; fp64/mixed):
+    한 번 계산 == 마스크 계산 (2e-10: CSV 의 11 자리가 한계), GPU fp64 == CPU (1e-9), GPU FMM (마스크) == CPU,
+    N 40960 Yukawa allpairs 의 두 방식 시간.
 
 ================================================================================
 평형 VACF (md-sim-42)

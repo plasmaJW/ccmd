@@ -117,6 +117,11 @@ int read_params(const char *filename, SimParams *p)
     p->stress           = 0;
     p->yukawa_kappa     = 0.0;
     p->kappa            = 0.0;
+    p->entropy          = 0;
+    p->entropy_interval = 0;
+    strncpy(p->entropy_moments, "M02 M03 M04 M11 M20", sizeof(p->entropy_moments) - 1);
+    p->entropy_moments[sizeof(p->entropy_moments) - 1] = '\0';
+    p->entropy_pair     = 1;
     p->gr_count         = 0;
     p->gr_rmax          = 5.0;
     p->gr_bins          = 250;
@@ -334,6 +339,21 @@ int read_params(const char *filename, SimParams *p)
             if      (strcmp(value, "on") == 0)  p->species_energy = 1;
             else if (strcmp(value, "off") == 0) p->species_energy = 0;
             else { in_error(); fprintf(stderr, "Error: species_energy must be on or off\n"); }
+        }
+        else if (strcmp(key, "entropy") == 0) {   /* md-sim-80 */
+            if      (strcmp(value, "on") == 0)  p->entropy = 1;
+            else if (strcmp(value, "off") == 0) p->entropy = 0;
+            else { in_error(); fprintf(stderr, "Error: entropy must be on or off\n"); }
+        }
+        else if (strcmp(key, "entropy_pair") == 0) {
+            if      (strcmp(value, "on") == 0)  p->entropy_pair = 1;
+            else if (strcmp(value, "off") == 0) p->entropy_pair = 0;
+            else { in_error(); fprintf(stderr, "Error: entropy_pair must be on or off\n"); }
+        }
+        else if (strcmp(key, "entropy_interval") == 0) p->entropy_interval = in_int(key, value);
+        else if (strcmp(key, "entropy_moments") == 0) {
+            strncpy(p->entropy_moments, value, sizeof(p->entropy_moments) - 1);
+            p->entropy_moments[sizeof(p->entropy_moments) - 1] = '\0';
         }
         else if (strcmp(key, "gr_steps") == 0) {
             p->gr_count = 0;

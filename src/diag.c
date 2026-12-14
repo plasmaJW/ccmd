@@ -210,12 +210,17 @@ int diag_stress_write(const SimParams *p, const ParticleSystem *ps, int gstep, c
     return 0;
 }
 
-int diag_species_pe(const SimParams *p, ParticleSystem *ps, DiagPotFn pot, void *arg, double *ust)
+/* md-sim-79: pe_all = the full potential of this configuration (NAN = not known). A species pair whose
+ * mask holds every particle (two species: the pair (0,1)) is then pe_all itself, the same call with the
+ * same charges -- one masked call fewer per output row (4 -> 3 for two species). */
+int diag_species_pe(const SimParams *p, ParticleSystem *ps, DiagPotFn pot, void *arg, double *ust, double pe_all)
 {
     int ns = p->num_species, n = ps->n;
     double *q = malloc(sizeof(double) * n);
     if (!q) return -1;
     double uself[MAX_SPECIES];
+    int cnt[MAX_SPECIES] = {0};
+    for (int i = 0; i < n; i++) if (ps->species_id[i] >= 0 && ps->species_id[i] < ns) cnt[ps->species_id[i]]++;
     for (int s = 0; s < ns; s++) {
         for (int i = 0; i < n; i++) q[i] = ps->species_id[i] == s ? ps->charge[i] : 0.0;
         if (pot(arg, ps, q, &uself[s]) != 0) { free(q); return -1; }
@@ -224,8 +229,11 @@ int diag_species_pe(const SimParams *p, ParticleSystem *ps, DiagPotFn pot, void 
     for (int s = 0; s < ns; s++)
         for (int t = s + 1; t < ns; t++) {
             double u2;
-            for (int i = 0; i < n; i++) q[i] = (ps->species_id[i] == s || ps->species_id[i] == t) ? ps->charge[i] : 0.0;
-            if (pot(arg, ps, q, &u2) != 0) { free(q); return -1; }
+            if (!isnan(pe_all) && cnt[s] + cnt[t] == n) u2 = pe_all;
+            else {
+                for (int i = 0; i < n; i++) q[i] = (ps->species_id[i] == s || ps->species_id[i] == t) ? ps->charge[i] : 0.0;
+                if (pot(arg, ps, q, &u2) != 0) { free(q); return -1; }
+            }
             ust[s * ns + t] = u2 - uself[s] - uself[t];
         }
     free(q);
@@ -267,23 +275,26 @@ int diag_gr_due(const SimParams *p, int step)
     return 0;
 }
 
-/* g_st(r) by a cell list (minimum image), r up to gr_rmax (capped at L/2).
- * g_st(r) = V/(N_s N_t) * <pairs s-t in shell>/(4 pi r^2 dr), s != t counted once per ordered pair
- * normalisation (s,t) and (t,s) are the same quantity; written for s <= t. */
-int diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep)
+/* Pair-distance histogram by a cell list (minimum image), r < rmax (capped at L/2 by the caller).
+ * h[(s*ns+t)*nb + b] (s <= t) counts each unordered pair once; cnt[s] = particles of species s.
+ * md-sim-80: split out of diag_gr_write so that entropy.c can use the same counts. */
+int diag_pair_hist(const SimParams *p, const ParticleSystem *ps, double rmax, int nb, double *h, int *cnt)
 {
-    int ns = p->num_species, n = ps->n, nb = p->gr_bins > 0 ? p->gr_bins : 250;
-    double L = p->box_length, rmax = p->gr_rmax > 0 ? p->gr_rmax : 5.0;
-    if (rmax > 0.5 * L) rmax = 0.5 * L;
+    int ns = p->num_species, n = ps->n;
+    double L = p->box_length;
     double dr = rmax / nb, rmax2 = rmax * rmax;
-    int nc = (int)floor(L / rmax); if (nc < 1) nc = 1; if (nc > 256) nc = 256;
+    /* md-sim-80: cells of side >= rmax/2 searched two cells out (about 40 % fewer distance checks than
+     * cells of side rmax); the counts are integers, so the histogram is the same as before */
+    int nc = (int)floor(2.0 * L / rmax); if (nc < 1) nc = 1; if (nc > 512) nc = 512;
+    int reach = nc >= 5 ? 2 : 0;
+    if (reach == 0) { nc = (int)floor(L / rmax); if (nc < 1) nc = 1; if (nc > 256) nc = 256; reach = nc >= 3 ? 1 : 0; }
     double cl = L / nc;
     int ncell = nc * nc * nc;
     int *head = malloc(sizeof(int) * ncell), *next = malloc(sizeof(int) * n);
-    double *h = calloc((size_t)ns * ns * nb, sizeof(double));
-    if (!head || !next || !h) { free(head); free(next); free(h); return -1; }
+    if (!head || !next) { free(head); free(next); return -1; }
+    memset(h, 0, sizeof(double) * (size_t)ns * ns * nb);
     for (int c = 0; c < ncell; c++) head[c] = -1;
-    int cnt[MAX_SPECIES] = {0};
+    for (int s = 0; s < ns; s++) cnt[s] = 0;
     for (int i = 0; i < n; i++) {
         double x = ps->pos[i].x - L * floor(ps->pos[i].x / L), y = ps->pos[i].y - L * floor(ps->pos[i].y / L),
                z = ps->pos[i].z - L * floor(ps->pos[i].z / L);
@@ -292,7 +303,6 @@ int diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep)
         next[i] = head[c]; head[c] = i;
         if (ps->species_id[i] >= 0 && ps->species_id[i] < ns) cnt[ps->species_id[i]]++;
     }
-    int reach = nc >= 3 ? 1 : 0;
     for (int cx = 0; cx < nc; cx++) for (int cy = 0; cy < nc; cy++) for (int cz = 0; cz < nc; cz++) {
         int c = (cx * nc + cy) * nc + cz;
         for (int ox = -reach; ox <= reach; ox++) for (int oy = -reach; oy <= reach; oy++) for (int oz = -reach; oz <= reach; oz++) {
@@ -315,10 +325,25 @@ int diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep)
         }
         cell_done:;
     }
+    free(head); free(next);
+    return 0;
+}
+
+/* g_st(r) = V/(N_s N_t) * <pairs s-t in shell>/(4 pi r^2 dr), s != t counted once per ordered pair
+ * normalisation (s,t) and (t,s) are the same quantity; written for s <= t. */
+int diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep)
+{
+    int ns = p->num_species, n = ps->n, nb = p->gr_bins > 0 ? p->gr_bins : 250;
+    double L = p->box_length, rmax = p->gr_rmax > 0 ? p->gr_rmax : 5.0;
+    if (rmax > 0.5 * L) rmax = 0.5 * L;
+    double dr = rmax / nb;
+    double *h = calloc((size_t)ns * ns * nb, sizeof(double));
+    int cnt[MAX_SPECIES] = {0};
+    if (!h || diag_pair_hist(p, ps, rmax, nb, h, cnt) != 0) { free(h); return -1; }
     char path[1400];
     snprintf(path, sizeof(path), "%s/gr_step%010d.dat", g_dir, gstep);
     FILE *f = fopen(path, "w");
-    if (!f) { free(head); free(next); free(h); return -1; }
+    if (!f) { free(h); return -1; }
     double V = L * L * L;
     fprintf(f, "# g_st(r) at step %d (t = %.6f), N = %d, L = %.6f, dr = %.6g, minimum image, r in r0 units\n# r", gstep, gstep * p->dt, n, L, dr);
     for (int s = 0; s < ns; s++) for (int t = s; t < ns; t++) fprintf(f, " g_%d%d", s, t);
@@ -334,7 +359,7 @@ int diag_gr_write(const SimParams *p, const ParticleSystem *ps, int gstep)
     }
     fclose(f);
     printf("  g(r) step %d -> %s\n", gstep, path);
-    free(head); free(next); free(h);
+    free(h);
     return 0;
 }
 

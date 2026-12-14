@@ -23,6 +23,6 @@ output/*.in
 output/dumps/
 output/_*/
 md_sim_mpi
-vel_dist
+/vel_dist
 tests/nhc_ness
 output/*/
