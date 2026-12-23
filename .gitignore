@@ -15,6 +15,7 @@ tests/compare_cpu_gpu
 tests/gpu_trajectory_test
 tests/gpu_scaling
 tests/relaxation_compare
+tests/test_rmin_attract
 
 # generated simulation output (keep the folder, ignore its contents)
 output/*.csv
@@ -26,3 +27,22 @@ md_sim_mpi
 /vel_dist
 tests/nhc_ness
 output/*/
+# test binaries added since version 81
+tests/test_box_aspect
+tests/test_kmodes
+tests/test_entropy
+tests/test_ewald
+tests/test_fmm
+tests/test_fmm_expansions
+tests/test_hermite
+tests/test_images
+tests/test_input_strict
+tests/test_yukawa
+tests/test_thermostat
+tests/emulate_fmm_gpu
+tests/compare_fmm_gpu
+tests/compare_fmm_gpu_box
+__pycache__/
+tests/bench_level
+tests/bench_scaling
+tests/compare_ewald_gpu

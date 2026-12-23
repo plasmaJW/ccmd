@@ -35,6 +35,7 @@
 
 #include <stdint.h>
 #include <math.h>
+#include "force_core.h"   /* md-sim-82: md_rmin2_attract_host / md_c_rmin2_attract_f */
 
 #ifdef __CUDACC__
   #define MDM_HD __host__ __device__ __forceinline__
@@ -96,11 +97,27 @@ MDM_HD float md_rsqrt_f(float r2)
     return y * (1.5f - 0.5f * r2 * y * y);
 }
 
+/* md-sim-82: rmin2 (and its inverse) for one pair; see force_core.h, rmin2_attract. */
+/* Returns 1 if the pair switched to rmin2_attract. */
+MDM_HD int md_pair_rmin2_f(float coeff, float *rmin2, float *inv_rmin2)
+{
+#ifdef __CUDA_ARCH__
+    if (coeff < 0.0f && md_c_rmin2_attract_f > 0.0f) { *rmin2 = md_c_rmin2_attract_f; *inv_rmin2 = md_c_inv_rmin2_attract_f; return 1; }
+#else
+    if (coeff < 0.0f && md_rmin2_attract_host > 0.0) {
+        *rmin2 = (float)md_rmin2_attract_host; *inv_rmin2 = (float)(1.0 / md_rmin2_attract_host);
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 /* Soft-core factor in FP32, same physics as md_softcore_factor:
  *   f = coeff / (max(r2, rmin2) * r)
  * written without a division: coeff * (1/r) * (1/max(r2, rmin2)). */
 MDM_HD float md_softcore_factor_f(float r2, float rmin2, float inv_rmin2, float coeff)
 {
+    md_pair_rmin2_f(coeff, &rmin2, &inv_rmin2);   /* md-sim-82 */
     float ir = md_rsqrt_f(r2);
     return (r2 > rmin2) ? coeff * ir * ir * ir : coeff * ir * inv_rmin2;
 }
@@ -109,8 +126,15 @@ MDM_HD float md_softcore_factor_f(float r2, float rmin2, float inv_rmin2, float 
 #define MD_TWO_OVER_SQRTPI_F 1.12837916709551257f
 MDM_HD float md_ewald_real_factor_f(float r2, float rmin2, float inv_rmin2, float alpha, float coeff)
 {
+    const int att = md_pair_rmin2_f(coeff, &rmin2, &inv_rmin2);   /* md-sim-82 */
     float ir = md_rsqrt_f(r2);
     float r = r2 * ir;
+    /* md-sim-82: inside the (larger) attractive core, erfc(a r)/r^3 and the soft-core correction 1/r^3 nearly
+     * cancel in FP32. Same value written with erfc - 1 = -erf (no cancellation). Only for pairs that use
+     * rmin2_attract, so every other pair keeps the md-sim-81 arithmetic bit for bit. */
+    if (att && r2 < rmin2)
+        return coeff * (ir * inv_rmin2 - erff(alpha * r) * ir * ir * ir
+                        + MD_TWO_OVER_SQRTPI_F * alpha * expf(-alpha * alpha * r2) * ir * ir);
     float f = coeff * (erfcf(alpha * r) * ir + MD_TWO_OVER_SQRTPI_F * alpha * expf(-alpha * alpha * r2)) * ir * ir;
     if (r2 < rmin2) f += coeff * (ir * inv_rmin2 - ir * ir * ir);
     return f;
@@ -120,6 +144,7 @@ MDM_HD float md_ewald_real_factor_f(float r2, float rmin2, float inv_rmin2, floa
  * md_yukawa_ewald_real_factor in force_core.h) */
 MDM_HD float md_yukawa_factor_f(float r2, float rmin2, float inv_rmin2, float kappa, float coeff)
 {
+    md_pair_rmin2_f(coeff, &rmin2, &inv_rmin2);   /* md-sim-82 */
     float ir = md_rsqrt_f(r2);
     if (r2 > rmin2) { float r = r2 * ir; return coeff * expf(-kappa * r) * (1.0f + kappa * r) * ir * ir * ir; }
     float rmin = sqrtf(rmin2);
@@ -127,6 +152,7 @@ MDM_HD float md_yukawa_factor_f(float r2, float rmin2, float inv_rmin2, float ka
 }
 MDM_HD float md_yukawa_ewald_real_factor_f(float r2, float rmin2, float inv_rmin2, float alpha, float kappa, float coeff)
 {
+    md_pair_rmin2_f(coeff, &rmin2, &inv_rmin2);   /* md-sim-82 */
     float ir = md_rsqrt_f(r2), r = r2 * ir, h = 0.5f * kappa / alpha;
     float A = expf(kappa * r) * erfcf(alpha * r + h), B = expf(-kappa * r) * erfcf(alpha * r - h);
     float G = expf(-alpha * alpha * r2 - h * h);

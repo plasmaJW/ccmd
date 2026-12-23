@@ -31,8 +31,11 @@ extern "C" {
 typedef struct {
     int p, ws, periodic, lev;        /* lev = leaf level, 8^lev leaves */
     double L;                        /* box side (periodic); free: set per call */
+    int K;                           /* md-sim-84: K cubic roots along z (box L x L x K L); 1 = cubic */
+    double Lz;                       /* md-sim-84: K L */
     int n;
-    /* lattice tensor (periodic), order 2p, index FMM_IDX; T[0] = c0 */
+    /* lattice tensor (periodic), order 2p, index FMM_IDX; T[0] = c0.
+     * md-sim-84: K tensors, T + delta * FMM_NC(2p) for root pairs with (t - s) mod K = delta */
     fmm_c *T;
     double xi;                       /* Ewald self constant lim (psi(r) - 1/r) */
     /* work arrays */
@@ -51,6 +54,9 @@ typedef struct {
  * leaf_level >= 0: that level (0 = no tree: P2P over the near block only).
  * Returns 0 on success. */
 int  fmm_init(FmmCtx *f, int n, int p, int ws, int periodic, double L, int leaf_level, int leaf_target);
+/* md-sim-84: periodic box L x L x K L (K >= 1 cubic roots along z; K = 1 is fmm_init). The leaf
+ * level counts particles per root (n / K). docs/BOX_ASPECT.txt */
+int  fmm_init_box(FmmCtx *f, int n, int p, int ws, int periodic, double L, int K, int leaf_level, int leaf_target);
 void fmm_free(FmmCtx *f);
 
 /* force (overwritten) = gamma * q_i * (field from all others, soft core in
@@ -69,6 +75,9 @@ double compute_potential_energy_fmm(ParticleSystem *ps, double box_length, doubl
  * the constant of the far part. alpha <= 0 -> 0.8/L. *xi = Ewald self
  * constant (for L = 1: -2.837297...). Returns 0. */
 int  fmm_lattice_tensor(int pp, int ws, double L, double alpha, fmm_c *T, double *xi);
+/* md-sim-84: the far operator between two of the K roots of a box L x L x K L, delta = (t - s) mod K
+ * (src/fmm_lattice.c). *xi is set for delta = 0 only. */
+int  fmm_lattice_tensor_box(int pp, int ws, double L, int K, int delta, double alpha, fmm_c *T, double *xi);
 
 #ifdef __cplusplus
 }

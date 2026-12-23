@@ -126,7 +126,7 @@ __global__ void k_p2m_fast(FmmDev d, int T)
     extern __shared__ double sh[];                     /* [T][nh][2] */
     const int c = blockIdx.x, nh = FMM_NH(d.p), p = d.p, t = threadIdx.x;
     int ix[3];
-    fmmg_cell_xyz(c, d.nside, ix);
+    fmmg_cell_xyz(c, d.nside, d.nside * fmmg_K(&d), ix);
     const double cx = (ix[0] + 0.5) * d.hleaf, cy = (ix[1] + 0.5) * d.hleaf, cz = (ix[2] + 0.5) * d.hleaf;
     const int k0 = d.leaf_start[c], k1 = d.leaf_start[c + 1];
     double sr = 0.0, si = 0.0;
@@ -168,7 +168,7 @@ __global__ void k_p2m_fast(FmmDev d, int T)
     }
 }
 __global__ void k_m2m(FmmDev d, int l){ for (int t = threadIdx.x; t < FMM_NH(d.p); t += blockDim.x) fmmg_m2m(&d, l, blockIdx.x, t); }
-__global__ void k_root(FmmDev d)      { for (int t = threadIdx.x; t < FMM_NH(d.p); t += blockDim.x) fmmg_root(&d, t); }
+__global__ void k_root(FmmDev d)      { for (int t = threadIdx.x; t < FMM_NH(d.p); t += blockDim.x) fmmg_root(&d, blockIdx.x, t); }   /* md-sim-85: block = root */
 /* M2L: one block per target cell, FMM_M2L_GROUPS warps; warp g sums its share
  * of the interaction list for every coefficient (lanes over coefficients),
  * then the partial sums are added in warp order (deterministic) */
@@ -329,7 +329,8 @@ __global__ void k_p2p(FmmDev d, double rmin2, double gamma, int want_pe, int c0,
                 if (valid) {
                     if (MIXED == 1) {
                         float pf[3];
-                        fmmg_p2p_tile32(sX, sY, sZ, 1, sq, m, j0, k, self, Xi, qg, d.scale64, rmin2f, inv_rmin2f, pf);
+                        fmmg_p2p_tile32(sX, sY, sZ, 1, sq, m, j0, k, self, Xi, qg, d.scale64, d.K > 1 ? d.scale64z : d.scale64,
+                                        rmin2f, inv_rmin2f, pf);
                         f[0] += pf[0]; f[1] += pf[1]; f[2] += pf[2];
                     } else if (MIXED == 2) {
                         float pf[3];
@@ -398,6 +399,10 @@ extern "C" double gpu_fmm_get_timing_gpu(int h, double t[6])
 }
 extern "C" double gpu_fmm_p2m_ms(void) { return g.t_p2m; }
 extern "C" void gpu_fmm_set_p2m_old(int on) { g.p2m_old = on; }
+static int g_aspect = 1;   /* md-sim-85: K roots along z (gpu_fmm_set_aspect), for the following gpu_fmm_init calls */
+extern "C" void gpu_fmm_set_aspect(int K) { g_aspect = K > 1 ? K : 1; }
+extern "C" int gpu_fmm_aspect(void) { return g_aspect; }
+static int kbits(int K) { int b = 0; while ((1 << b) < K) b++; return b; }   /* bits for the z root index */
 
 static int init_one(const GpuCtx *ctx, int p, int ws, int periodic, double L, int lev)
 {
@@ -407,12 +412,16 @@ static int init_one(const GpuCtx *ctx, int p, int ws, int periodic, double L, in
         return -1;
     }
     int n = ctx->n;
-    if (fmmg_build_tables(&g.tb, p, ws, periodic, periodic ? L : 1.0, lev)) return -1;
+    const int K = periodic ? g_aspect : 1;
+    if (fmmg_build_tables_box(&g.tb, p, ws, periodic, periodic ? L : 1.0, K, lev)) return -1;
     FmmDev *d = &g.d;
     memset(d, 0, sizeof(*d));
     d->n = n; d->p = p; d->ws = ws; d->periodic = periodic; d->lev = lev; d->nside = 1 << lev;
-    d->nleaf = d->nside * d->nside * d->nside; d->nc = g.tb.nc; d->nc2 = g.tb.nc2; d->ns_off = g.tb.ns_off;
+    d->nleaf = d->nside * d->nside * d->nside * K; d->nc = g.tb.nc; d->nc2 = g.tb.nc2; d->ns_off = g.tb.ns_off;
     d->nc_total = g.tb.nc_total; d->L = L; d->hleaf = L / d->nside;
+    d->K = K; d->Lz = L * K;   /* md-sim-85 */
+    d->scale64z = (float)(d->Lz * MD_TWO_POW_M64);
+    d->Lzf = (float)d->Lz; d->invLzf = (float)(1.0 / d->Lz); d->scale40z = (float)(d->Lz / 16777216.0);
     d->x = ctx->d_pos_x; d->y = ctx->d_pos_y; d->z = ctx->d_pos_z; d->q = ctx->d_charge;
     d->fx = ctx->d_frc_x; d->fy = ctx->d_frc_y; d->fz = ctx->d_frc_z; d->pe = ctx->d_pe;
     size_t noff = (size_t)d->ns_off * d->ns_off * d->ns_off, P2 = 2 * p + 1;
@@ -445,16 +454,16 @@ static int init_one(const GpuCtx *ctx, int p, int ws, int periodic, double L, in
     CK(cudaMalloc(&g.d_lev_off, sizeof(int) * (lev + 2)));
     CK(cudaMalloc(&g.d_Rtab, sizeof(fmm_c) * 8 * d->nc));
     CK(cudaMalloc(&g.d_Itab, sizeof(fmm_c) * noff * d->nc2));
-    CK(cudaMalloc(&g.d_T, sizeof(fmm_c) * d->nc2));
+    CK(cudaMalloc(&g.d_T, sizeof(fmm_c) * d->nc2 * (size_t)K));
     CK(cudaMalloc(&g.d_rs, sizeof(double) * (lev + 1) * P2)); CK(cudaMalloc(&g.d_is, sizeof(double) * (lev + 1) * P2));
     CK(cudaMemcpy(g.d_lev_off, g.tb.lev_off, sizeof(int) * (lev + 2), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(g.d_Rtab, g.tb.Rtab, sizeof(fmm_c) * 8 * d->nc, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(g.d_Itab, g.tb.Itab, sizeof(fmm_c) * noff * d->nc2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(g.d_T, g.tb.T, sizeof(fmm_c) * d->nc2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(g.d_T, g.tb.T, sizeof(fmm_c) * d->nc2 * (size_t)K, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(g.d_rs, g.tb.rs, sizeof(double) * (lev + 1) * P2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(g.d_is, g.tb.is, sizeof(double) * (lev + 1) * P2, cudaMemcpyHostToDevice));
     d->lev_off = g.d_lev_off; d->Rtab = g.d_Rtab; d->Itab = g.d_Itab; d->T = g.d_T; d->rs = g.d_rs; d->is = g.d_is;
-    int end_bit = 3 * lev > 0 ? 3 * lev : 1;
+    int end_bit = 3 * lev + kbits(K) > 0 ? 3 * lev + kbits(K) : 1;
     CK(cub::DeviceRadixSort::SortPairs(NULL, g.cub_bytes, d->key, d->key_s, d->perm, d->perm_s, n, 0, end_bit));
     CK(cudaMalloc(&g.d_cub, g.cub_bytes));
     for (int i = 0; i < 8; i++) CK(cudaEventCreate(&g.ev[i]));
@@ -475,6 +484,10 @@ extern "C" int gpu_fmm_init(const GpuCtx *ctx, int p, int ws, int periodic, doub
     CK(cudaGetDevice(&gs[0].dev));
     if (GG > 1 && !periodic) {
         fprintf(stderr, "Error: the GPU FMM over several GPUs is periodic only\n");
+        return -1;
+    }
+    if (GG > 1 && g_aspect > 1) {   /* md-sim-85 */
+        fprintf(stderr, "Error: the GPU FMM with box_aspect > 1 runs on one GPU in this version\n");
         return -1;
     }
     if (init_one(ctx, p, ws, periodic, L, lev)) return -1;
@@ -620,13 +633,14 @@ extern "C" void gpu_fmm_free(void)
  * ancestors of the target leaves), L2P and P2P for the target leaves only. */
 static int launch(FmmDev d, double rmin2, double gamma, int want_pe, int xa, int xb)
 {
-    const int B = 128, n = d.n, nb = (n + B - 1) / B, ns = d.nside;
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
+    const int B = 128, n = d.n, nb = (n + B - 1) / B, ns = d.nside, K = fmmg_K(&d), nsz = ns * K;
     const int nh = FMM_NH(d.p), tb = nh < 256 ? ((nh + 31) / 32) * 32 : 256;
     const int tbf = d.nc < 256 ? ((d.nc + 31) / 32) * 32 : 256;
     const int tim = gs[0].timing;   /* md-sim-60: every GPU records its own stages (events of its state) */
     d.mixed_m2l = g.mixed && d.periodic && !want_pe;
     d.mixed_p2p = (g.mixed && d.periodic && !want_pe) ? (d.nside >= 2 * (d.ws + 1) ? 1 : (g.smallbox_fp64 ? 0 : 2)) : 0;
-    int end_bit = 3 * d.lev > 0 ? 3 * d.lev : 1;
+    int end_bit = 3 * d.lev + kbits(K) > 0 ? 3 * d.lev + kbits(K) : 1;
     if (tim) cudaEventRecord(g.ev[0]);
     k_keys<<<nb, B>>>(d);
     CK(cub::DeviceRadixSort::SortPairs(g.d_cub, g.cub_bytes, d.key, d.key_s, d.perm, d.perm_s, n, 0, end_bit));
@@ -644,30 +658,30 @@ static int launch(FmmDev d, double rmin2, double gamma, int want_pe, int xa, int
         k_p2m_fast<<<d.nleaf, tb, sizeof(double) * 2 * (size_t)T * nh>>>(d, T);
     }
     if (tim) cudaEventRecord(g.ev[6]);
-    for (int l = d.lev - 1; l >= 0; l--) k_m2m<<<1 << (3 * l), tb>>>(d, l);
-    if (d.mixed_m2l) for (int l = 1; l <= d.lev; l++) k_mf<<<1 << (3 * l), tbf>>>(d, l);
+    for (int l = d.lev - 1; l >= 0; l--) k_m2m<<<K << (3 * l), tb>>>(d, l);
+    if (d.mixed_m2l) for (int l = 1; l <= d.lev; l++) k_mf<<<K << (3 * l), tbf>>>(d, l);
     if (tim) cudaEventRecord(g.ev[2]);
-    k_root<<<1, tb>>>(d);
+    k_root<<<K, tb>>>(d);
     const size_t m2l_sh = sizeof(double) * 2 * FMM_M2L_GROUPS * nh;
-    const long long leaf_cells = (long long)(xb - xa) * (1 << d.lev) * (1 << d.lev);
+    const long long leaf_cells = (long long)(xb - xa) * (1 << d.lev) * ((1 << d.lev) * K);
     const int one = d.lev >= 1 && d.lev <= FMM_M2L_MAXLEV &&
                     (g_m2l_mode == 2 || (g_m2l_mode == 0 && leaf_cells <= (long long)FMM_M2L_ONE_PER_SM * (g.nsm > 0 ? g.nsm : 1)));
     g_m2l_last_one = one;
     if (!one) {
         for (int l = 1; l <= d.lev; l++) {
-            const int sh = d.lev - l, nl = 1 << l;
+            const int sh = d.lev - l, nl = 1 << l, nlz = nl * K;
             const int la = xa >> sh, lb = ((xb - 1) >> sh) + 1;          /* x columns of the ancestors */
-            k_m2l<<<(lb - la) * nl * nl, 32 * FMM_M2L_GROUPS, m2l_sh>>>(d, l, la * nl * nl);
+            k_m2l<<<(lb - la) * nl * nlz, 32 * FMM_M2L_GROUPS, m2l_sh>>>(d, l, la * nl * nlz);
         }
     } else if (d.lev >= 1) {   /* md-sim-69: one M2L launch for all levels, then the L2L level by level */
         M2LPlan pl;
         memset(&pl, 0, sizeof(pl));
         int nbk = 0;
         for (int l = 1; l <= d.lev; l++) {
-            const int sh = d.lev - l, nl = 1 << l;
+            const int sh = d.lev - l, nl = 1 << l, nlz = nl * K;
             const int la = xa >> sh, lb = ((xb - 1) >> sh) + 1;
-            pl.l[pl.n] = l; pl.c0[pl.n] = la * nl * nl; pl.b0[pl.n] = nbk;
-            nbk += (lb - la) * nl * nl;
+            pl.l[pl.n] = l; pl.c0[pl.n] = la * nl * nlz; pl.b0[pl.n] = nbk;
+            nbk += (lb - la) * nl * nlz;
             pl.n++;
         }
         pl.b0[pl.n] = nbk;
@@ -680,7 +694,7 @@ static int launch(FmmDev d, double rmin2, double gamma, int want_pe, int xa, int
         }
     }
     if (tim) cudaEventRecord(g.ev[3]);
-    const int c0 = xa * ns * ns, c1 = xb * ns * ns;
+    const int c0 = xa * ns * nsz, c1 = xb * ns * nsz;
     if (d.periodic) {
         k_bgleaf<<<(d.nleaf + B - 1) / B, B>>>(d);
         if (gs[0].bg_old) k_bgtotal<<<1, 1>>>(d);             /* md-sim-61 and earlier (bench A/B) */
@@ -870,7 +884,7 @@ extern "C" int gpu_fmm_potential(GpuCtx *ctx, double rmin2, double gamma, double
 static double fmm_device_bytes(int n, int p, int lev, int split)
 {
     double nc = (double)(p + 1) * (p + 1), cells = 0.0;
-    for (int l = 0; l <= lev; l++) cells += (double)(1 << (3 * l));
+    for (int l = 0; l <= lev; l++) cells += (double)g_aspect * (double)(1 << (3 * l));   /* md-sim-85 */
     return cells * nc * (16.0 + 16.0 + 8.0)          /* M, Lc, Mf */
          + (double)n * (8 * 3 + 8 * 3 + 8 + 8 + 8 * 3 + 8 * 3 + 16 + 8 * 3)
          + (split > 1 ? 32.0 * n * split : 0.0);
@@ -890,8 +904,8 @@ extern "C" int gpu_fmm_tune_level(GpuCtx *ctx, int p, int ws, double L, int lev0
     for (int pass = 0; pass < 3; pass++) {               /* lev0 first: it is the reference */
         int lev = pass == 0 ? lev0 : (pass == 1 ? lev0 - 1 : lev0 + 1);
         if (lev < 0 || lev > 7) continue;
-        double per_leaf = (double)n / (double)(1 << (3 * lev));
-        int split = fmmg_p2p_split_count(n, 1 << (3 * lev), ws);
+        double per_leaf = (double)n / ((double)g_aspect * (double)(1 << (3 * lev)));   /* md-sim-85: K roots */
+        int split = fmmg_p2p_split_count(n, g_aspect * (1 << (3 * lev)), ws);
         if (pass > 0 && (per_leaf < 4.0 || per_leaf > 4096.0)) continue;
         if (pass > 0 && fmm_device_bytes(n, p, lev, split) > 0.5 * (double)fr) {
             printf("  level %d: skipped (device memory)\n", lev);
@@ -916,7 +930,7 @@ extern "C" int gpu_fmm_tune_level(GpuCtx *ctx, int p, int ws, double L, int lev0
             gpu_fmm_free();
             if (bad) { g.smallbox_req = keep_req; cudaEventDestroy(a); cudaEventDestroy(b); return -1; }
             float t = ms[0] + ms[1] + ms[2] - fminf(ms[0], fminf(ms[1], ms[2])) - fmaxf(ms[0], fmaxf(ms[1], ms[2]));
-            printf("  level %d (%d leaves, %.1f particles/leaf)%s: %.3f ms per force\n", lev, 1 << (3 * lev), per_leaf,
+            printf("  level %d (%d leaves, %.1f particles/leaf)%s: %.3f ms per force\n", lev, g_aspect * (1 << (3 * lev)), per_leaf,
                    small ? (sb ? ", near field fp64" : ", near field image index") : "", t);
             if (pass == 0 && sb == m0) { t0 = t; tbest = t; best = lev; best_sb = sb; }
             else if (t < 0.97 * t0 && t < tbest) { tbest = t; best = lev; best_sb = sb; }

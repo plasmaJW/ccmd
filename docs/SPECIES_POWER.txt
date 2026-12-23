@@ -1,0 +1,54 @@
+species_power.csv (md-sim-83)
+=============================
+
+Power exchanged between species, sampled during the run.
+
+Keys
+  species_power=on|off          default off
+  species_power_interval=<n>    sample every n steps (global step grid, like output_interval); required when on
+  species_power_pairs=a-b[,c-d] species pairs, at most 4; default 0-1
+
+Definition (one pair a-b)
+  The forces are recomputed at the sample step with the charges of all other species set to zero:
+    masks {a}, {b}, {a,b}    (a mask shared by several pairs is computed once)
+    F^(b)_i = F_i[{a,b}] - F_i[{a}]      for i in a     (force of species b on particle i)
+    P_ab = sum_{i in a} v_i . F^(b)_i                     power of b on a (energy into a per time)
+    P_aa = sum_{i in a} v_i . F_i[{a}]   = -dU_aa/dt
+  and the same with a and b exchanged. Then, exactly for the dynamics,
+    dK_a/dt = sum_t P_at,   P_ab + P_ba = -dU_ab/dt,   P_aa = -dU_aa/dt.
+  With two species, dK_a/dt = P_ab + P_aa. With three species one pair a-b is enough to fix all six P_st
+  together with K_s and U_st (species_energy.csv); a second pair is a self-check.
+  1/2 (P_ab - P_ba) = P_ab + 1/2 dU_ab/dt drops the part that goes back and forth while two particles pass.
+
+Meaning with three or more species (md-sim-84 note)
+  With three or more species, P_ab is the power of the direct force of the b particles on a. It need not
+  equal the a-b exchange term of a kinetic theory (Lenard-Balescu): the screening cloud of a third species c
+  around b acts on a through P_ac, and P_ab - (a-b term) is a cyclic flow a -> b -> c -> a that does not
+  appear in the species energies and vanishes when all temperatures are equal.
+
+Columns
+  step, time (= step x dt, code time units),
+  K_s for every species in a pair, P_ab and P_ba for every pair, P_ss for every species in a pair.
+  Totals over the species (not per particle), reported units (x temperature_report_scale; gamma mode: energy in kT0),
+  power in energy per code time unit. Positions, velocities and K are those of the full step; %.15e.
+
+Forces
+  Same force method and precision as the stepping (allpairs, ewald, fmm, images; fp64 or mixed), the same pair law
+  (soft core rmin2, rmin2_attract, Yukawa). Masked charges change the Ewald/FMM charge sums as for species_energy.
+  On the GPU the stepping force is saved before the masked evaluations and put back afterwards, so the trajectory is
+  bit-identical to a run without species_power (tested on the CPU; tests/test_species_power_run.sh checks it on the GPU).
+
+Cost
+  (number of masks) force evaluations per sample, plus a download of positions, velocities and masked forces on the GPU.
+  One pair: 3 evaluations. Two pairs sharing a species (0-1,0-2): 5. tools/check_inputs/md_check.py prints the estimate.
+
+Limits
+  GPU: gpu_count=1 and one MPI rank (the run stops otherwise). CPU: any force method.
+
+Continuations
+  species_power.csv is opened for appending and trimmed after the checkpoint step like the other CSV files;
+  a run continued through restart.in gives the same file as an uninterrupted run (tested).
+
+Related
+  State files with other masses (init_mode=file): the masses of the file are used; md-sim-83 prints a note when they differ
+  from speciesN_mass.

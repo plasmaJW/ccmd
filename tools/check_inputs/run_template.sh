@@ -8,6 +8,7 @@
 # ------------------------------------------------------------------
 set -e                                   # a failed run stops the script
 cd "$(dirname "$0")/../.."               # md-sim top folder (adjust if you move this file)
+export CUDA_DEVICE_ORDER=PCI_BUS_ID      # md-sim-86: GPU ids as nvidia-smi lists them (CUDA_VISIBLE_DEVICES)
 
 python3 tools/check_inputs/md_check.py "$0" || exit 1
 

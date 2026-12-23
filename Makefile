@@ -12,7 +12,7 @@ HEADERS = $(wildcard include/*.h)
 
 TARGET = md_sim
 VEL_DIST_TARGET = vel_dist
-SRC = src/main.c src/mpi_layer.c src/particle.c src/init.c src/mode.c src/force_cpu.c src/integrate.c src/moments.c src/energy.c src/io_input.c src/io_output.c src/dump.c src/rundir.c src/hmoments.c src/ewald.c src/fmm_cpu.c src/fmm_lattice.c src/diag.c src/bfield.c src/posopt.c src/thermo.c src/entropy.c
+SRC = src/main.c src/mpi_layer.c src/particle.c src/init.c src/mode.c src/force_cpu.c src/integrate.c src/moments.c src/energy.c src/io_input.c src/io_output.c src/dump.c src/rundir.c src/hmoments.c src/ewald.c src/fmm_cpu.c src/fmm_lattice.c src/diag.c src/bfield.c src/posopt.c src/thermo.c src/entropy.c src/species_power.c src/kmodes.c
 OBJ = $(SRC:.c=.o)
 DEP = $(OBJ:.o=.d)
 
@@ -87,7 +87,7 @@ MPI_GTL ?=
 GPU_MPI_LINK = $(if $(MPI_INC),$(if $(MPI_LIB),-L$(MPI_LIB) -Xlinker -rpath -Xlinker $(MPI_LIB)) -lmpi)
 CPU_MPI_LINK = $(GPU_MPI_LINK)
 
-.PHONY: gpu-entropy-test gpu-thermostat-test gpu-posopt-test gpu-yukawa-test mpi-test gpu-mpi-test gpu-multi-test gpu-multi-bench gpu-fmm-phases gpu-main-test-large gpu-scaling-fmm gpu-fmm-chain-test gpu-fmm-test fmm-test fmm-accuracy gpu-chain-test bench-precision emulate-mixed all clean test check-inputs compare-force-methods force-power-diag gpu-ewald-test scenario-rutherford scenario-orbit scenario-relaxation scenarios gpu gpu-test gpu-trajectory gpu-scaling relaxation-compare gpu-main-test
+.PHONY: gpu-species-power-test gpu-rmin-attract-test gpu-entropy-test gpu-thermostat-test gpu-posopt-test gpu-yukawa-test mpi-test gpu-mpi-test gpu-multi-test gpu-multi-bench gpu-fmm-phases gpu-main-test-large gpu-scaling-fmm gpu-fmm-chain-test gpu-fmm-test fmm-test fmm-accuracy gpu-chain-test bench-precision emulate-mixed all clean test check-inputs compare-force-methods force-power-diag gpu-ewald-test scenario-rutherford scenario-orbit scenario-relaxation scenarios gpu gpu-test gpu-trajectory gpu-scaling relaxation-compare gpu-main-test
 
 all: $(TARGET)
 
@@ -111,6 +111,16 @@ HERMITE_TEST_SRC = tests/test_hermite.c src/hmoments.c src/particle.c
 
 test: $(TARGET) $(TEST_TARGET) $(GAMMA_MODE_TEST_TARGET) $(RMAX_TEST_TARGET) $(MULTISPECIES_TEST_TARGET) $(FORTRAN_RT_TARGET) $(HERMITE_TEST_TARGET) $(VEL_DIST_TARGET) $(EWALD_TEST_TARGET) $(IMAGES_TEST_TARGET)
 	$(MAKE) --no-print-directory tests/test_yukawa && ./tests/test_yukawa
+	$(CC) $(CFLAGS) -o tests/test_rmin_attract tests/test_rmin_attract.c $(LDFLAGS) && ./tests/test_rmin_attract
+	sh tests/test_rmin_attract_run.sh ./$(TARGET)
+	sh tests/test_species_power_run.sh ./$(TARGET)
+	$(CC) $(CFLAGS) -fopenmp -o tests/test_box_aspect tests/test_box_aspect.c src/fmm_cpu.c src/fmm_lattice.c src/ewald.c src/particle.c src/force_cpu.c src/energy.c $(LDFLAGS) && ./tests/test_box_aspect 10 2 3 8
+	$(CC) $(CFLAGS) -o tests/test_kmodes tests/test_kmodes.c src/kmodes.c src/particle.c $(LDFLAGS) && d=$$(mktemp -d) && ./tests/test_kmodes $$d && rm -rf $$d
+	sh tests/test_box_aspect_run.sh ./$(TARGET)
+	python3 tests/test_tile_state.py
+	python3 tests/test_perturb_state.py
+	python3 tests/test_md_check_dt.py
+	sh tests/test_energy_health_sign.sh ./$(TARGET)
 	sh tests/test_yukawa_run.sh ./$(TARGET)
 	sh tests/test_posopt.sh ./$(TARGET)
 	sh tests/test_thermostat.sh ./$(TARGET)
@@ -195,7 +205,7 @@ $(RELAX_TARGET): tests/scenario_two_species_relaxation.c $(SCENARIO_SRC_COMMON) 
 
 scenarios: scenario-rutherford scenario-orbit scenario-relaxation
 
-gpu: $(GPU_MAIN_TARGET) tests/compare_fmm_gpu tests/bench_scaling tests/bench_level $(GPU_TEST_TARGET) $(GPU_TRAJ_TARGET) $(GPU_SCALE_TARGET) $(RELAX_CMP_TARGET) $(GPU_EWALD_TEST_TARGET)
+gpu: $(GPU_MAIN_TARGET) tests/compare_fmm_gpu tests/compare_fmm_gpu_box tests/bench_scaling tests/bench_level $(GPU_TEST_TARGET) $(GPU_TRAJ_TARGET) $(GPU_SCALE_TARGET) $(RELAX_CMP_TARGET) $(GPU_EWALD_TEST_TARGET)
 
 $(MPI_TARGET): $(SRC) $(HEADERS)
 	$(if $(MPI_INC),$(CC) -I$(MPI_INC),$(MPICC)) $(MPI_CFLAGS) -DMD_HAVE_MPI -o $@ $(SRC) $(CPU_MPI_LINK) -lm
@@ -318,12 +328,12 @@ check-inputs:
 	python3 tools/check_inputs/md_check.py $(F)
 
 clean:
-	rm -f $(BENCH_PREC_TARGET) $(EMULATE_MIXED_TARGET) tests/test_input_strict tests/nhc_ness tests/test_fmm_expansions tests/test_fmm tests/fmm_accuracy tests/emulate_fmm_gpu tests/compare_fmm_gpu tests/bench_scaling tests/bench_level
+	rm -f $(BENCH_PREC_TARGET) $(EMULATE_MIXED_TARGET) tests/test_input_strict tests/nhc_ness tests/test_fmm_expansions tests/test_fmm tests/fmm_accuracy tests/test_box_aspect tests/test_kmodes tests/emulate_fmm_gpu tests/compare_fmm_gpu tests/compare_fmm_gpu_box tests/bench_scaling tests/bench_level
 	rm -f tests/bench_multi_gpu tests/bench_fmm_phases vel_dist tests/test_hermite tests/test_ewald tests/test_images tests/compare_force_methods tests/force_power_diag $(GPU_EWALD_TEST_TARGET)
 	rm -f $(MPI_TARGET) $(GPU_MPI_TARGET) tests/test_entropy
 	rm -f $(GPU_MAIN_TARGET) $(GPU_TEST_TARGET) $(GPU_TRAJ_TARGET) $(GPU_SCALE_TARGET) $(RELAX_CMP_TARGET)
 	rm -f $(OBJ) $(DEP) $(TARGET) $(TEST_TARGET) $(GAMMA_MODE_TEST_TARGET) $(RMAX_TEST_TARGET) $(MULTISPECIES_TEST_TARGET) $(FORTRAN_RT_TARGET) $(RUTHERFORD_TARGET) $(ORBIT_TARGET) $(RELAX_TARGET)
-	rm -f tests/*.d tests/test_yukawa tests/test_mpi_exchange tests/bench_mpi_bw
+	rm -f tests/*.d tests/test_yukawa tests/test_rmin_attract tests/test_mpi_exchange tests/bench_mpi_bw
 	rm -rf output/_fortran_roundtrip output/_restart_test output/_chain_test
 
 # Pull in the auto-generated header dependencies (silently ignored on a
@@ -367,11 +377,28 @@ fmm-accuracy: tests/fmm_accuracy
 # speed vs Ewald fp64/mixed.  make gpu-fmm-test ARCH=sm_89 [F="state.in 8 2 -1 5 1"]
 tests/compare_fmm_gpu: tests/compare_fmm_gpu.cu tests/pair_scale.h $(GPU_SRC) src/ewald.c src/fmm_cpu.c $(GPU_TEST_DEPS) $(HEADERS)
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp -o $@ tests/compare_fmm_gpu.cu $(GPU_SRC) src/ewald.c src/fmm_cpu.c $(GPU_TEST_DEPS) -lm -lgomp
+tests/compare_fmm_gpu_box: tests/compare_fmm_gpu_box.cu $(GPU_SRC) src/ewald.c src/fmm_cpu.c $(GPU_TEST_DEPS) $(HEADERS)
+	$(NVCC) $(NVCCFLAGS) -Xcompiler -fopenmp -o $@ tests/compare_fmm_gpu_box.cu $(GPU_SRC) src/ewald.c src/fmm_cpu.c $(GPU_TEST_DEPS) -lm -lgomp
+# md-sim-85: GPU FMM with box_aspect (K roots along z) against the CPU reference and Ewald
+gpu-fmm-box-test: tests/compare_fmm_gpu_box
+	./tests/compare_fmm_gpu_box $(if $(F),$(F),2048 8 2 8 32 128)
 gpu-fmm-test: tests/compare_fmm_gpu
 	./tests/compare_fmm_gpu $(if $(F),$(F),40960 8 2 -1 5 0)
 # chained GPU FMM run == straight run (deterministic GPU FMM)
 gpu-yukawa-test: $(TARGET) $(GPU_MAIN_TARGET)
 	sh tests/test_yukawa_run.sh ./$(TARGET) ./$(GPU_MAIN_TARGET)
+
+# md-sim-82: rmin2_attract on the GPU (allpairs/ewald fp64+mixed, fmm mixed; docs/RMIN_ATTRACT.txt)
+gpu-rmin-attract-test: $(TARGET) $(GPU_MAIN_TARGET)
+	sh tests/test_rmin_attract_run.sh ./$(TARGET) ./$(GPU_MAIN_TARGET)
+
+# md-sim-83: species_power.csv on the GPU (docs/SPECIES_POWER.txt)
+gpu-species-power-test: $(GPU_MAIN_TARGET)
+	sh tests/test_species_power_run.sh ./$(GPU_MAIN_TARGET) gpu
+
+# md-sim-84: box_aspect (L x L x K L) with the GPU Ewald, fp64 and mixed (docs/BOX_ASPECT.txt)
+gpu-box-aspect-test: $(TARGET) $(GPU_MAIN_TARGET)
+	sh tests/test_box_aspect_run.sh ./$(GPU_MAIN_TARGET) gpu ./$(TARGET)
 
 # md-sim-79: species_energy in one pass on the GPU == masked calls == CPU; output cost of both
 gpu-species-pe-test: $(TARGET) $(GPU_MAIN_TARGET)

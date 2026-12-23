@@ -16,7 +16,7 @@
  *
  *   r_0 (inter-particle spacing) is fixed to 1 as the simulation's length
  *   unit, so from L_0 = L_box * N^(-1/3):
- *       box_length = N_total^(1/3)
+ *       box_length = N_total^(1/3)   (md-sim-84: (N_total / box_aspect)^(1/3), L_z = box_aspect L)
  *
  *   The force law F_ij = Gamma*Z_i*Z_j/(2*r_ij^2) must match this
  *   codebase's coeff = gamma*charge_i*charge_j, so:

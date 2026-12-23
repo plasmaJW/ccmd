@@ -151,6 +151,34 @@ __global__ void fix_kernel(const double * __restrict__ pos_x,
     }
 }
 
+/* md-sim-84: L x L x Lz box (box_aspect > 1): z is a fraction of Lz. Used by the GPU Ewald only. */
+__global__ void fix_kernel_box(const double * __restrict__ pos_x,
+                               const double * __restrict__ pos_y,
+                               const double * __restrict__ pos_z,
+                               unsigned long long * __restrict__ fix, int n, double inv_box, double inv_boxz)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        fix[3 * i]     = md_fix64(pos_x[i], inv_box);
+        fix[3 * i + 1] = md_fix64(pos_y[i], inv_box);
+        fix[3 * i + 2] = md_fix64(pos_z[i], inv_boxz);
+    }
+}
+
+extern "C" int gpu_make_fixed_box(GpuCtx *ctx, double box_length, double box_lz)
+{
+    if (box_lz == box_length) return gpu_make_fixed(ctx, box_length);   /* cubic: the md-sim-83 kernel */
+    int block = 256, grid = (ctx->n + block - 1) / block;
+    fix_kernel_box<<<grid, block>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_fix,
+                                    ctx->n, 1.0 / box_length, 1.0 / box_lz);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "fix_kernel_box launch failed: %s\n", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 extern "C" int gpu_make_fixed(GpuCtx *ctx, double box_length)
 {
     int block = 256, grid = (ctx->n + block - 1) / block;
@@ -239,6 +267,7 @@ static int forces_multi(GpuCtx *ctx, double box_length, double rmin2, double rma
         const GpuPart *q = gpu_multi_part(g);
         const int ni = q->i1 - q->i0, grid = (ni + block - 1) / block;
         if (gpu_multi_select(g) != 0) return -1;
+        if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
         if (mixed) {
             if (g_kappa > 0.0)
                 force_kernel_mixed<1><<<grid, block, shmem>>>(q->fix, q->charge, q->frc_x, q->frc_y, q->frc_z, n,
@@ -294,6 +323,7 @@ extern "C" int gpu_compute_forces(GpuCtx *ctx, double box_length,
     if (gpu_multi_count() > 1) {   /* md-sim-55 */
         return forces_multi(ctx, box_length, rmin2, rmax2, gamma);
     }
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     int block = ctx->block_size;
     int grid  = (ctx->n + block - 1) / block;
     size_t shmem = 4 * (size_t)block * sizeof(double);
@@ -502,6 +532,7 @@ extern "C" int gpu_potential_species(GpuCtx *ctx, double box_length, double rmin
 {
     const int ns = ctx->sp_ns;
     if (ns < 2 || !ctx->d_sp) return 1;
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     if (gpu_fmm_active() || gpu_multi_count() > 1) return 1;
     if (gpu_ewald_active()) return gpu_ewald_potential_species(ctx, rmin2, gamma, ust, pe_out);
     if (g_image_shells > 0) return 1;
@@ -541,6 +572,7 @@ extern "C" int gpu_compute_potential(GpuCtx *ctx, double box_length,
     if (gpu_fmm_active()) {
         return gpu_fmm_potential(ctx, rmin2, gamma, pe_out);
     }
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     int block = ctx->block_size;
     int grid  = (ctx->n + block - 1) / block;
     size_t shmem = 4 * (size_t)block * sizeof(double);
@@ -559,6 +591,7 @@ extern "C" int gpu_compute_potential(GpuCtx *ctx, double box_length,
         for (int g = G - 1; g >= 0; g--) {
             const GpuPart *q = gpu_multi_part(g);
             if (gpu_multi_select(g) != 0) return -1;
+            if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
             if (g_kappa > 0.0)
                 potential_kernel<1><<<(q->i1 - q->i0 + block - 1) / block, block, shmem>>>(
                     q->pos_x, q->pos_y, q->pos_z, q->charge, q->pe,

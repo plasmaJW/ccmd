@@ -118,15 +118,15 @@ INT_KEYS = {"num_steps", "output_interval", "energy_interval", "random_seed", "n
             "fmm_p", "fmm_ws", "fmm_level", "fmm_leaf",
             "gr_bins", "thermostat_steps", "thermostat_interval", "thermostat_nhc_chain",
             "vacf_interval", "vacf_lags", "vacf_start", "posopt_cycles_min", "posopt_cycles_max",
-            "entropy_interval"}
-FLT_KEYS = {"dt", "box_length", "rmin2", "rmax2", "gamma", "coupling_gamma", "progress_seconds",
+            "entropy_interval", "species_power_interval", "box_aspect", "kmodes_m", "kmodes_interval"}
+FLT_KEYS = {"dt", "box_length", "rmin2", "rmin2_attract", "rmax2", "gamma", "coupling_gamma", "progress_seconds",
             "ewald_tol", "ewald_alpha", "ewald_rc", "rmax_box", "energy_ref",
             "gr_rmax", "legacy_pe_factor", "bfield", "bfield_beta", "bmom_vt", "yukawa_kappa",
             "posopt_temperature", "posopt_window", "posopt_z", "posopt_scale_min", "posopt_scale_max",
             "posopt_sample", "posopt_cycle", "posopt_kmax_ratio", "thermostat_tau"}
 STR_KEYS = {"output_file", "init_file", "fortran_pos_file", "fortran_vel_file", "dump_dir",
             "run_root", "run_name", "moments", "wall_limit", "checkpoint_seconds", "gr_steps",
-            "thermostat_nhc_state", "entropy_moments"}
+            "thermostat_nhc_state", "entropy_moments", "species_power_pairs"}
 ENUM_KEYS = {
     "init_mode": ("random", "file", "fortran_dump"),
     "run_mode": ("conventional", "gamma"),
@@ -141,6 +141,8 @@ ENUM_KEYS = {
     "fmm_smallbox": ("auto", "image", "fp64"),
     "species_energy": ("on", "off"),                       # md-sim-41 (species diagnostics)
     "entropy": ("on", "off"),                              # md-sim-80
+    "species_power": ("on", "off"),                        # md-sim-83 (species_power.csv, docs/SPECIES_POWER.txt)
+    "kmodes": ("on", "off"),                               # md-sim-84 (kmodes.csv, docs/KMODES.txt)
     "entropy_pair": ("on", "off"),
     "stress": ("on", "off"),                               # md-sim-47 (stress.csv: kinetic + virial)
     "bmom": ("on", "off"),                                 # md-sim-50 (bmom.csv, docs/BFIELD.txt)
@@ -156,7 +158,8 @@ ALL_KEYS = INT_KEYS | FLT_KEYS | STR_KEYS | set(ENUM_KEYS)
 
 def md_defaults():
     return dict(
-        num_steps=1000, dt=0.001, box_length=100.0, rmin2=0.01, rmax2=1.0e18, gamma=1.0,
+        num_steps=1000, dt=0.001, box_length=100.0, rmin2=0.01, rmin2_attract=0.0, species_power="off", species_power_interval=0, species_power_pairs="0-1", rmax2=1.0e18, gamma=1.0,
+        box_aspect=1, kmodes="off", kmodes_m=10, kmodes_interval=0,
         output_interval=10, energy_interval=0, output_file="output/trajectory.csv",
         init_mode="random", random_seed=12345, init_file="", num_species=1,
         species=[dict(count=0, mass=1.0, charge=1.0, temperature=0.0, drift=[0.0, 0.0, 0.0])
@@ -313,6 +316,73 @@ def _similar(a, b):
             cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
         prev = cur
     return prev[-1] <= 2
+
+
+# ------------------------------------------ close collisions (md-sim-88) -----
+# Pair Monte Carlo of the code's KDK step and soft core, like charges, thermal relative speeds (docs/TIME_STEP.txt).
+# x = dt w / b0, y = rmin / b0; h = energy gain per particle and per n b0^2 w t in units of 2T (one species),
+# j = rate of collisions with |dE| > 3T, same scaling. Rows: y; columns: x.
+CC_X = (0.05, 0.1, 0.16, 0.32, 0.64)
+CC_Y = (0.03, 0.1, 0.3, 1.0, 1.6)
+CC_H = ((4.2e-7, 1.6e-4, 6.1e-3, 4.1e-1, 8.6),
+        (3.8e-7, 1.1e-4, 2.5e-3, 1.3e-1, 2.4),
+        (3.8e-7, 1.2e-5, 3.8e-4, 3.2e-2, 6.5e-1),
+        (3.8e-7, 2.6e-6, 1.4e-5, 5.8e-4, 2.5e-2),
+        (3.8e-7, 1.7e-6, 1.0e-5, 3.2e-4, 2.9e-3))
+CC_J = ((4.9e-8, 1.3e-5, 2.2e-4, 5.5e-3, 5.8e-2),
+        (4.9e-8, 1.3e-5, 2.2e-4, 5.5e-3, 5.8e-2),
+        (3.8e-11, 6.2e-9, 3.2e-5, 5.5e-3, 5.8e-2),
+        (1e-12, 1e-12, 1e-12, 9.1e-10, 8.7e-4),
+        (1e-12, 1e-12, 1e-12, 1e-12, 8.9e-11))
+
+
+def _cc_interp(tab, x, y):
+    """bilinear in (log x, log y, log value), clamped to the table"""
+    lx, ly = math.log(min(max(x, CC_X[0]), CC_X[-1])), math.log(min(max(y, CC_Y[0]), CC_Y[-1]))
+    def cell(g, v):
+        i = 0
+        while i < len(g) - 2 and v > math.log(g[i + 1]):
+            i += 1
+        return i, (v - math.log(g[i])) / (math.log(g[i + 1]) - math.log(g[i]))
+    i, fx = cell(CC_X, lx)
+    j, fy = cell(CC_Y, ly)
+    v = lambda jj, ii: math.log(tab[jj][ii])
+    return math.exp((1 - fy) * ((1 - fx) * v(j, i) + fx * v(j, i + 1))
+                    + fy * ((1 - fx) * v(j + 1, i) + fx * v(j + 1, i + 1)))
+
+
+def collision_heating(species, g_code, rmin, dt, time, volume):
+    """Expected heating (fraction of the kinetic energy) by unresolved like-charge pair collisions in an NVE run.
+
+    species: dicts n (count), m, q, T (code units, T = m <w^2> per component). For each like-charge pair:
+    w^2 = T_a/m_a + T_b/m_b, T_ab = mu w^2, b0 = g_code q_a q_b / (2 T_ab). Returns None when nothing applies, else
+    heat, jumps (expected number of |dE| > 3T), and x, y, a, b, dt20 of the pair with the largest heating."""
+    kin = 1.5 * sum(s["n"] * s["T"] for s in species)
+    if not (kin > 0 and volume > 0 and dt > 0 and time > 0 and rmin > 0):
+        return None
+    heat = jumps = 0.0
+    best = None
+    for a, A in enumerate(species):
+        for b in range(a, len(species)):
+            B = species[b]
+            if not (A["n"] > 0 and B["n"] > 0 and A["m"] > 0 and B["m"] > 0 and A["q"] * B["q"] > 0):
+                continue
+            w2 = A["T"] / A["m"] + B["T"] / B["m"]
+            if not w2 > 0:
+                continue
+            w = math.sqrt(w2)
+            T = A["m"] * B["m"] / (A["m"] + B["m"]) * w2
+            b0 = g_code * A["q"] * B["q"] / (2.0 * T)
+            x, y = dt * w / b0, rmin / b0
+            pairs = A["n"] * B["n"] / volume * (1.0 if a == b else 2.0) * b0 * b0 * w * time
+            h = pairs * _cc_interp(CC_H, x, y) * 2.0 * T / kin
+            heat += h
+            jumps += pairs * _cc_interp(CC_J, x, y)
+            if best is None or h > best[0]:
+                best = (h, x, y, a, b, b0 / (20.0 * w))
+    if best is None:
+        return None
+    return dict(heat=heat, jumps=jumps, x=best[1], y=best[2], a=best[3], b=best[4], dt20=best[5], over=best[1] > CC_X[-1])
 
 
 # ------------------------------------------------------- particle files -----
@@ -727,6 +797,14 @@ def check_md_run(cmd, rep, world, ctx):
     elif P["energy_interval"] > P["output_interval"] > 0:
         rep.info(f"energy_interval={P['energy_interval']}: 사이의 출력 줄은 energy, energy_health 가 nan "
                  "(species_energy 도 이 간격). 궤적은 같음")
+    if P["backend"] == "gpu" and P["force_method"] == "fmm" and P["pair_precision"] == "mixed":   # md-sim-86
+        ns_ = P["num_species"]
+        calls = 1 + ns_ + (ns_ * (ns_ - 1) // 2 if ns_ >= 3 else 0) if (P["species_energy"] == "on" and ns_ >= 2) else 1
+        ei = P["energy_interval"] if P["energy_interval"] > 0 else P["output_interval"]
+        if ei > 0 and 6.0 * calls / ei > 0.2:
+            rep.warn(f"GPU FMM mixed: energy 줄마다 FP64 FMM 퍼텐셜 계산 {calls} 번 (한 번에 mixed 힘 약 6 step) -> {ei} step 마다면 "
+                     f"stepping 시간의 약 {600.0 * calls / ei:.0f} % 추가. 긴 run 은 energy_interval (output_interval 의 배수) 을 "
+                     "늘릴 것 (docs/BOX_ASPECT.txt, Cost)")
     if P["output_interval"] <= 0:
         rep.err(f"output_interval={P['output_interval']}: 0 이하이면 'step % output_interval' 에서 "
                 f"0 으로 나누어 md_sim 이 바로 죽음")
@@ -828,7 +906,7 @@ def check_md_run(cmd, rep, world, ctx):
             rep.err("init_mode=fortran_dump 인데 fortran_pos_file / fortran_vel_file 이 없음")
         else:
             pp, vp = _abs(cwd, P["fortran_pos_file"]), _abs(cwd, P["fortran_vel_file"])
-            L = n_keys ** (1 / 3) if gamma_mode else P["box_length"]
+            L = (n_keys / max(P["box_aspect"], 1)) ** (1 / 3) if gamma_mode else P["box_length"]
             parts = _need_fortran(pp, vp, n_keys, L, sp, rep, world, ctx)
             m = re.search(r"t=\s*([0-9.]+)_pos\.csv$", pp)
             if m and P["dt"] > 0:
@@ -863,11 +941,68 @@ def check_md_run(cmd, rep, world, ctx):
             rep.info(f"drift 로 더해지는 총 운동량 = ({ptot[0]:+.4g},{ptot[1]:+.4g},{ptot[2]:+.4g}) (0 이 아님)")
 
     n_total = parts.n if parts else n_keys
-    L = (n_total ** (1 / 3) if n_total > 0 else 0.0) if gamma_mode else P["box_length"]
+    K = P["box_aspect"]   # md-sim-84: L = L_x = L_y, L_z = K L
+    L = ((n_total / max(K, 1)) ** (1 / 3) if n_total > 0 else 0.0) if gamma_mode else P["box_length"]
 
     # ---- force method / cutoffs
     if not P["rmin2"] > 0:
         rep.err(f"rmin2={P['rmin2']}: 0 이하이면 soft core 가 없어져 가까운 쌍에서 힘이 발산")
+    if P["species_power"] == "on":   # md-sim-83
+        if P["species_power_interval"] <= 0:
+            rep.err("species_power=on 에는 species_power_interval > 0 (step) 이 필요 -- md_sim 이 즉시 종료함")
+        prs = []
+        for tok in str(P["species_power_pairs"]).split(","):
+            m = re.match(r"^\s*(\d+)\s*-\s*(\d+)\s*$", tok)
+            if not m:
+                rep.err(f"species_power_pairs={P['species_power_pairs']}: 0-1 또는 0-1,0-2 꼴이어야 함"); prs = []; break
+            prs.append((int(m.group(1)), int(m.group(2))))
+        for a_, b_ in prs:
+            if a_ == b_ or a_ >= P["num_species"] or b_ >= P["num_species"]:
+                rep.err(f"species_power_pairs: {a_}-{b_} 는 num_species={P['num_species']} 아래의 서로 다른 두 종이어야 함")
+        if len(prs) > 4:
+            rep.err("species_power_pairs: 쌍은 4 개까지")
+        if P["backend"] == "gpu" and P["gpu_count"] > 1:
+            rep.err("species_power=on 은 gpu_count=1 에서만 -- md_sim_gpu 가 즉시 종료함")
+        sps = set(x for pr in prs for x in pr)
+        nmask = len(sps) + len(prs)
+        if P["species_power_interval"] > 0:
+            rep.info(f"species_power: 표본마다 힘 {nmask} 번 (stepping 과 같은 방법·정밀도), {P['species_power_interval']} step 마다 "
+                     f"-> stepping 비용의 약 {100.0 * nmask / P['species_power_interval']:.1f} % 추가")
+    if not (1 <= K <= 4096):   # md-sim-84 (docs/BOX_ASPECT.txt)
+        rep.err(f"box_aspect={K}: 1..4096 의 정수 (L_z / L_x) -- md_sim 이 즉시 종료함")
+    elif K > 1:
+        why = None
+        if str(P.get("gr_steps", "")).strip(): why = "gr_steps"
+        elif P.get("entropy") == "on": why = "entropy=on"
+        elif P.get("posopt", "off") != "off": why = "posopt"
+        elif P.get("dump_interval", 0) > 0 and P.get("dump_format") in ("fortran", "both"): why = "dump_format=fortran/both"
+        elif P["init_mode"] == "fortran_dump": why = "init_mode=fortran_dump"
+        elif P["gpu_count"] > 1: why = "gpu_count > 1"
+        elif P["backend"] == "gpu" and P["force_method"] not in ("ewald", "fmm"): why = "backend=gpu 의 allpairs/images (GPU 에서는 ewald, fmm 만)"
+        if why:
+            rep.err(f"box_aspect={K} > 1 은 {why} 와 함께 쓸 수 없음 (md-sim-84) -- md_sim 이 즉시 종료함")
+        if P["init_mode"] == "random" and not (P.get("thermostat_steps", 0) > 0 and P.get("thermostat_type") in ("langevin", "andersen")):   # md-sim-85
+            rep.warn(f"box_aspect={K} 에 init_mode=random: 차폐되지 않은 긴 파장 z 모드가 플라즈마 진동을 크게 들뜨게 함 "
+                     "(압력 비등방, kmodes 잡음). 평형 시작을 권함: 정육면체 평형 dump 를 tools/tile_state.py 로 이어 붙이거나, "
+                     "thermostat_type=langevin 구간을 둠 (docs/BOX_ASPECT.txt)")
+        if L > 0:
+            rep.info(f"box_aspect={K}: L_x = L_y = {L:.6g}, L_z = {K * L:.6g} (N/V 는 정육면체와 같음)")
+            if P["force_method"] == "ewald":
+                rep.info(f"box_aspect={K}: Ewald k 벡터 수가 같은 L_x 의 정육면체의 약 {K} 배 (L_z 에 비례) -- 큰 K 에서는 FMM (cpu) 이 쌈")
+            if P["force_method"] == "fmm" and n_total > 0:
+                per_root = n_total / K
+                rep.info(f"box_aspect={K}: FMM 은 정육면체 뿌리 {K} 개, 뿌리당 입자 {per_root:.0f}")
+    if P.get("kmodes") == "on":   # md-sim-84
+        if P["kmodes_interval"] <= 0:
+            rep.err("kmodes=on 에는 kmodes_interval > 0 (step) 이 필요 -- md_sim 이 즉시 종료함")
+        if not (1 <= P["kmodes_m"] <= 4096):
+            rep.err(f"kmodes_m={P['kmodes_m']}: 1..4096")
+        if L > 0 and P["kmodes_m"] >= 1:
+            import math as _m
+            rep.info(f"kmodes: k = 2 pi m / L_z, m = 1..{P['kmodes_m']} (k_min = {2 * _m.pi / (max(K, 1) * L):.4g}), "
+                     f"표본마다 O(N x {P['kmodes_m']}), {P['kmodes_interval']} step 마다")
+    if P["rmin2_attract"] < 0:   # md-sim-82
+        rep.err(f"rmin2_attract={P['rmin2_attract']}: 0 이상이어야 함 (0 = 끌리는 쌍도 rmin2)")
     rmax2 = P["rmax2"]
     if P["rmax_box"] > 0 and L > 0:
         rmax2 = (P["rmax_box"] * L) ** 2
@@ -957,6 +1092,42 @@ def check_md_run(cmd, rep, world, ctx):
         if r > 1:
             rep.warn(f"5σ 속도 입자가 한 step 에 soft core 반지름의 {r:.1f}배를 이동 (dt·v/rmin) -- "
                      f"근접 충돌이 해상되지 않을 수 있음 (경험적 기준)")
+
+    # ---- md-sim-82: dt for attractive pairs (docs/RMIN_ATTRACT.txt): dt <= tau_core / 16,
+    #      tau_core = sqrt(rmin^3 mu / (4 gamma_code |q_s q_t|)), mu = reduced mass (code units)
+    g_code = (P["coupling_gamma"] / 2.0) if gamma_mode else P["gamma"]
+    rmin2_a = P["rmin2_attract"] if P["rmin2_attract"] > 0 else P["rmin2"]
+    if P["dt"] > 0 and rmin2_a > 0 and g_code > 0:
+        for a in range(len(sp)):
+            for b in range(a, len(sp)):
+                qa, qb, ma, mb = sp[a]["charge"], sp[b]["charge"], sp[a]["mass"], sp[b]["mass"]
+                if qa * qb < 0 and ma > 0 and mb > 0 and sp[a]["count"] > 0 and sp[b]["count"] > 0:
+                    mu = ma * mb / (ma + mb)
+                    tau = math.sqrt(rmin2_a ** 1.5 * mu / (4.0 * g_code * abs(qa * qb)))
+                    if P["dt"] > tau / 8.0:
+                        rep.warn(f"종 {a}-{b} 는 끌리는 쌍: soft core 를 지나는 시간 tau_core = {tau:.3g}, "
+                                 f"dt = {P['dt']:.3g} > tau_core/8 -- 에너지 보존이 깨질 수 있음 "
+                                 f"(권장 dt <= tau_core/16 = {tau / 16:.3g}; docs/RMIN_ATTRACT.txt)")
+
+    # ---- md-sim-88: heating by unresolved close collisions of like charges (docs/TIME_STEP.txt)
+    if P["dt"] > 0 and P["rmin2"] > 0 and g_code > 0 and L > 0 and n_total > 0 and P["num_steps"] > 0:
+        T_c = []      # code temperature (m <w^2> per component) of each species
+        for k, s in enumerate(sp):
+            t_ = tscale * s["temperature"]
+            if im == "file" and parts and parts.vth.get(k, 0.0) > 0:
+                t_ = s["mass"] * parts.vth[k] ** 2
+            T_c.append(t_)
+        nk = [(parts.sid_counts.get(k, s["count"]) if parts else s["count"]) for k, s in enumerate(sp)]
+        est = collision_heating([dict(n=nk[k], m=s["mass"], q=s["charge"], T=T_c[k]) for k, s in enumerate(sp)],
+                                g_code, math.sqrt(P["rmin2"]), P["dt"], P["num_steps"] * P["dt"], max(K, 1) * L ** 3)
+        if est:
+            msg = (f"같은 부호 쌍의 근접 충돌: dt = b0/w 의 {est['x']:.2g} 배, rmin = {est['y']:.2g} b0 (종 {est['a']}-{est['b']}). "
+                   f"예상 수치 가열은 {P['num_steps']} step 동안 운동 에너지의 약 {100 * est['heat']:.2g} %"
+                   + (" 이상" if est["over"] else ""))
+            if est["heat"] > 1e-3:
+                rep.warn(msg + f" -- dt 를 줄일 것 (권장 dt <= b0/(20 w) = {est['dt20']:.3g}; docs/TIME_STEP.txt)")
+            elif est["heat"] > 1e-4 or est["jumps"] >= 1:
+                rep.info(msg + f", 한 번에 3T 넘게 뛰는 충돌의 기대 수 {est['jumps']:.2g} (docs/TIME_STEP.txt)")
 
     # ---- GPU
     if P["backend"] == "gpu":

@@ -13,8 +13,8 @@ void resolve_gamma_mode(SimParams *p)
         n_total += p->species[s].count;
     }
 
-    /* r_0 = 1 (length unit) => box_length = N^(1/3) */
-    p->box_length = cbrt((double)n_total);
+    /* r_0 = 1 (length unit) => box_length = N^(1/3); md-sim-84: L_x = (N/K)^(1/3), L_z = K L_x */
+    p->box_length = cbrt((double)n_total / (double)(p->box_aspect > 0 ? p->box_aspect : 1));
 
     /* coeff = gamma*Z_i*Z_j must equal Gamma*Z_i*Z_j/2 */
     p->gamma = p->coupling_gamma / 2.0;
@@ -36,7 +36,7 @@ void resolve_gamma_box(SimParams *p, int n)
     if (p->mode != RUN_MODE_GAMMA || n <= 0) {
         return;
     }
-    double L = cbrt((double)n);
+    double L = cbrt((double)n / (double)(p->box_aspect > 0 ? p->box_aspect : 1));   /* md-sim-84 */
     if (fabs(L - p->box_length) > 1e-12 * L) {
         printf("Note: gamma mode box_length set from the loaded particle count: N=%d -> L=%.6f "
                "(input species counts implied %.6f)\n", n, L, p->box_length);

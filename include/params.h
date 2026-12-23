@@ -74,8 +74,19 @@ typedef struct {
     int    num_steps;
     double dt;
     double box_length;      /* PBC box edge length, centered on the origin.
-                              * RUN_MODE_GAMMA overwrites this with N^(1/3). */
+                              * RUN_MODE_GAMMA overwrites this with N^(1/3).
+                              * md-sim-84: with box_aspect K > 1 this is L_x = L_y; L_z = K box_length
+                              * (gamma mode: box_length = (N/K)^(1/3)). docs/BOX_ASPECT.txt */
+    int    box_aspect;        /* md-sim-84: integer aspect K = L_z / L_x (default 1 = cubic) */
+    int    kmodes;            /* md-sim-84: kmodes.csv on/off (docs/KMODES.txt) */
+    int    kmodes_m;          /* md-sim-84: modes m = 1..kmodes_m, k = 2 pi m / L_z */
+    int    kmodes_interval;   /* md-sim-84: sample every this many steps (global step grid) */
     double rmin2;             /* soft-core cutoff, squared */
+    double rmin2_attract;     /* md-sim-82: soft-core cutoff squared for pairs with q_i q_j < 0; 0 = use rmin2 */
+    int    species_power;          /* md-sim-83: species_power.csv on/off (docs/SPECIES_POWER.txt) */
+    int    species_power_interval; /* md-sim-83: sample every this many steps (global step grid) */
+    int    species_power_npair;    /* md-sim-83: number of species pairs (1..4) */
+    int    species_power_pair[4][2];
     double rmax2;             /* interaction-range cutoff, squared (pairs beyond
                               * this contribute zero force/energy). Default is
                               * a very large sentinel value, i.e. no cutoff. */

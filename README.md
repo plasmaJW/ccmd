@@ -19,16 +19,16 @@ measured as a reference for kinetic theory.
 
 - Language: C and CUDA C. CPU reference backend; one or several NVIDIA GPUs
   (RTX 4090, GH200), optionally over MPI.
-- Version: 81 (the development series is numbered md-sim-NN; "CCMD version 81"
-  is md-sim-81). Changes since version 78: `CHANGES.md`.
+- Version: 88 (the development series is numbered md-sim-NN; "CCMD version 88"
+  is md-sim-88). Changes since versions 78 and 81: `CHANGES.md`.
 - Lineage: CCMD is a successor of the CUDA Fortran MD code used in
   J. Jo *et al.*, Phys. Plasmas **32**, 053902 (2025); it keeps that code's
   units (gamma mode), initialization and moment definitions, rewritten in CUDA C.
 - Authors: see `AUTHORS` and "Contributors" below. License: GNU General Public License v3.0 or later
   (`LICENSE`, `NOTICE`).
 - Citation: see `CITATION.cff`. All versions: doi:10.5281/zenodo.24591545;
-  version 78: doi:10.5281/zenodo.24591546 (each later release has its own
-  version DOI on Zenodo).
+  version 81: doi:10.5281/zenodo.25190725; version 78: doi:10.5281/zenodo.24591546
+  (each later release has its own version DOI on Zenodo).
 - Documentation: `docs/*.txt` (mostly in Korean).
 
 ## Contributors
@@ -128,7 +128,8 @@ step,time,temperature,flux_x,flux_y,flux_z,T_species0,...,energy,energy_health
 
 `energy` is kinetic plus the shifted potential, and `energy_health` is
 `r = sqrt((E0-U)/K)` -- reported, never applied (see "Energy health" below);
-it should stay at 1 to roundoff. On the GPU backend positions and
+it should stay at 1 to roundoff. **Below 1 the total energy has
+increased, above 1 it has decreased**: `E - E0 = K (1 - r^2)`. On the GPU backend positions and
 velocities stay on the device and are copied out only at output steps, and
 the potential for the energy column is computed on the device too, so
 writing diagnostics does not add an O(N^2) CPU pass.
@@ -163,7 +164,8 @@ FMM expansions and the CPU emulation of the GPU FMM kernels, strict input
 parsing) and run tests (backends, chained and node-failure continuation,
 species energy, VACF, units, run tools, stress, magnetic field). Each prints PASS or
 FAIL. GPU checks: `make gpu-main-test`, `make gpu-chain-test`,
-`make gpu-fmm-test`, `make gpu-fmm-chain-test`, `make gpu-entropy-test` (md-sim-80). MPI checks
+`make gpu-fmm-test`, `make gpu-fmm-chain-test`, `make gpu-entropy-test` (md-sim-80), `make gpu-rmin-attract-test` (md-sim-82), `make gpu-species-power-test` (md-sim-83),
+`make gpu-box-aspect-test`, `make gpu-fmm-box-test` (md-sim-84, 85). MPI checks
 (md-sim-64): `make mpi-test` (CPU, needs mpirun), `make gpu-mpi-test NP=2 G=1`.
 
 ## Validation scenarios
@@ -378,6 +380,46 @@ s_M = -ln n + 3/2 ln(pi vT^2) + 3/2 and the non-Maxwell part ds from the Grad ex
 corrected for counting noise. `s_total = s_kin + s2`. The trajectory is unchanged. Equilibrium excess entropy
 s_ex(Gamma) by thermodynamic integration over runs at several Gamma: `tools/entropy/entropy_ti.py`.
 Formulas, noise, cost (pair part about 2 s per row at N 1e5 on one CPU core) and an OCP check: docs/ENTROPY.txt.
+
+## Soft core for attractive pairs (md-sim-82)
+
+`rmin2_attract=X` (default 0 = off) gives every pair with q_i q_j < 0 its own soft
+core r_min^2 = X; same-sign pairs keep `rmin2`. It applies to every force path
+(allpairs, images, Ewald, FMM, Yukawa; fp64 and mixed; CPU and GPU) and to the
+potential. With all charges of one sign, or with `rmin2_attract = rmin2`, the run
+is byte-identical to the run without the key. Time step for attractive pairs:
+dt <= tau_core/16, tau_core = sqrt(r_min^3 mu / (4 gamma_code |q_i q_j|))
+(`md_check.py` warns). Details and tests: `docs/RMIN_ATTRACT.txt`,
+`make test` (`tests/test_rmin_attract*`), `make gpu-rmin-attract-test`.
+
+## Time step for close collisions (md-sim-88)
+
+For like charges a safe choice is dt <= b0/(20 v_T), b0 = coupling_gamma/2 r0 (one species). `md_check.py` estimates the
+heating by unresolved pair collisions over the whole run from dt, rmin2 and the run length, and warns above 0.1 % of
+the kinetic energy. Table, scaling to several species and checks: `docs/TIME_STEP.txt`.
+
+## Power between species (md-sim-83)
+
+`species_power=on` with `species_power_interval=<steps>` writes `species_power.csv`: for each pair in
+`species_power_pairs` (default `0-1`, up to 4 pairs, e.g. `0-1,0-2`) the power P_ab = sum_{i in a} v_i . F^(b)_i of
+species b on species a and P_ba, the self terms P_aa = -dU_aa/dt, and K_s at the same full step (totals,
+reported units). The forces are recomputed with charge masks {a}, {b}, {a,b} by the stepping's force method and
+precision; the trajectory is byte-identical to the run without the key. GPU: gpu_count=1. Definitions, columns, cost:
+`docs/SPECIES_POWER.txt`; tests: `make test` (`tests/test_species_power_run.sh`), `make gpu-species-power-test`.
+
+## Long boxes and Fourier modes along z (md-sim-84)
+
+`box_aspect=K` (integer, default 1) makes the periodic box L x L x K L; in gamma mode L = (N/K)^(1/3). CPU: all force
+methods (FMM with K cubic roots and per-pair lattice tensors); GPU: Ewald and (md-sim-85) FMM, one GPU. Start a long box
+from equilibrium, not from `init_mode=random`: (md-sim-86) an equilibrated cube tiled with `tools/tile_state.py` (v2:
+positions wrapped, every copy's velocities redrawn), then a Langevin stage of at least ln(K) thermostat_tau t_p, then NVE.
+Use GPU FMM mixed for long boxes and a long `energy_interval` (each energy row runs FP64 FMM potentials).
+(md-sim-87) `tools/perturb_state.py` adds flow or temperature modes sin(2 pi m z / L_z) to a state at the start of
+the NVE part, also as a +-eps pair from the same state.
+`kmodes=on` with `kmodes_interval=<steps>` and `kmodes_m=<M>` writes `kmodes.csv`: for each species and
+k = 2 pi m / L_z the cos/sin amplitudes of density, flow, T_par, T_perp, pi_xz, pi_yz, heat flux and the next vector
+moment. K = 1 runs are byte-identical to md-sim-83. Details, limits and tests: `docs/BOX_ASPECT.txt`,
+`docs/KMODES.txt`; `make test` (`tests/test_box_aspect*`, `tests/test_kmodes.c`), `make gpu-box-aspect-test`.
 
 ## Strict input parsing (md-sim-31)
 
@@ -873,9 +915,20 @@ code's `r` was not 1, and the difference was being injected as heat every
 step.
 
 Read `r` as a diagnostic: it should sit at 1 to roundoff (measured
-`1 +/- 4e-5` with a cutoff at 0.5L, `1 +/- 1e-5` without). When it drifts,
-the integration is losing energy and the fix is to address that -- smaller
-dt, consistent cutoff -- not to rescale.
+`1 +/- 4e-5` with a cutoff at 0.5L, `1 +/- 1e-5` without). The sign
+is easy to misread, because `r` is the factor that would *restore* E0, not
+the ratio E/E0:
+
+```
+E - E0 = K (1 - r^2)     r < 1: energy was gained (numerical heating)
+                         r > 1: energy was lost
+```
+
+(`r = 0.9996` is a gain of 0.08 % of K.) A steady slope and a single step
+mean different things: a slope is an accumulated integration or force error;
+a step of order T/K_total between two rows, flat before and after, is one
+close pair collision that dt did not resolve (docs/TIME_STEP.txt). The fix is
+a smaller dt or a consistent cutoff, not rescaling.
 
 ### Cross-code comparison
 

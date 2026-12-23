@@ -50,7 +50,16 @@ int read_params(const char *filename, SimParams *p)
     p->num_steps       = 1000;
     p->dt              = 0.001;
     p->box_length      = 100.0;
+    p->box_aspect      = 1;      /* md-sim-84 */
+    p->kmodes          = 0;
+    p->kmodes_m        = 10;
+    p->kmodes_interval = 0;
     p->rmin2           = 0.01;
+    p->rmin2_attract   = 0.0;    /* md-sim-82 */
+    p->species_power   = 0;      /* md-sim-83 */
+    p->species_power_interval = 0;
+    p->species_power_npair = 1;
+    p->species_power_pair[0][0] = 0; p->species_power_pair[0][1] = 1;
     p->rmax2           = 1.0e18; /* effectively no cutoff unless the user sets one */
     p->gamma           = 1.0;
     p->output_interval = 10;
@@ -201,7 +210,16 @@ int read_params(const char *filename, SimParams *p)
         if      (strcmp(key, "num_steps")       == 0) p->num_steps       = in_int(key, value);
         else if (strcmp(key, "dt")              == 0) p->dt              = in_dbl(key, value);
         else if (strcmp(key, "box_length")      == 0) p->box_length      = in_dbl(key, value);
+        else if (strcmp(key, "box_aspect")      == 0) p->box_aspect      = in_int(key, value);   /* md-sim-84 */
+        else if (strcmp(key, "kmodes") == 0) {   /* md-sim-84 */
+            if      (strcmp(value, "on") == 0)  p->kmodes = 1;
+            else if (strcmp(value, "off") == 0) p->kmodes = 0;
+            else { in_error(); fprintf(stderr, "Error: kmodes must be on or off\n"); }
+        }
+        else if (strcmp(key, "kmodes_m")        == 0) p->kmodes_m        = in_int(key, value);   /* md-sim-84 */
+        else if (strcmp(key, "kmodes_interval") == 0) p->kmodes_interval = in_int(key, value);   /* md-sim-84 */
         else if (strcmp(key, "rmin2")           == 0) p->rmin2           = in_dbl(key, value);
+        else if (strcmp(key, "rmin2_attract")   == 0) p->rmin2_attract   = in_dbl(key, value);   /* md-sim-82 */
         else if (strcmp(key, "rmax2")           == 0) p->rmax2           = in_dbl(key, value);
         else if (strcmp(key, "gamma")           == 0) p->gamma           = in_dbl(key, value);
         else if (strcmp(key, "output_interval") == 0) p->output_interval = in_int(key, value);
@@ -334,6 +352,27 @@ int read_params(const char *filename, SimParams *p)
             if      (strcmp(value, "on") == 0)  p->stress = 1;
             else if (strcmp(value, "off") == 0) p->stress = 0;
             else { in_error(); fprintf(stderr, "Error: stress must be on or off\n"); }
+        }
+        else if (strcmp(key, "species_power") == 0) {   /* md-sim-83 */
+            if      (strcmp(value, "on") == 0)  p->species_power = 1;
+            else if (strcmp(value, "off") == 0) p->species_power = 0;
+            else { in_error(); fprintf(stderr, "Error: species_power must be on or off\n"); }
+        }
+        else if (strcmp(key, "species_power_interval") == 0) p->species_power_interval = in_int(key, value);   /* md-sim-83 */
+        else if (strcmp(key, "species_power_pairs") == 0) {   /* md-sim-83: e.g. 0-1 or 0-1,0-2 */
+            int np = 0, ok = 1;
+            const char *c = value;
+            while (*c && ok) {
+                int a, b, used = 0;
+                if (np >= 4 || sscanf(c, " %d - %d%n", &a, &b, &used) != 2) { ok = 0; break; }
+                p->species_power_pair[np][0] = a; p->species_power_pair[np][1] = b; np++;
+                c += used;
+                while (*c == ' ' || *c == '\t') c++;
+                if (*c == ',') c++;
+                else if (*c) ok = 0;
+            }
+            if (!ok || np == 0) { in_error(); fprintf(stderr, "Error: species_power_pairs must be like 0-1 or 0-1,0-2 (at most 4 pairs)\n"); }
+            else p->species_power_npair = np;
         }
         else if (strcmp(key, "species_energy") == 0) {
             if      (strcmp(value, "on") == 0)  p->species_energy = 1;
@@ -488,6 +527,7 @@ int read_params(const char *filename, SimParams *p)
         fprintf(stderr, "Error: gpu_count > 1 needs force_method=fmm, allpairs or images "
                         "(Ewald runs on one GPU; docs/MULTI_GPU.txt)\n");
     }
+    if (p->rmin2_attract < 0.0) { in_error(); fprintf(stderr, "Error: rmin2_attract must be >= 0 (0 = attractive pairs use rmin2)\n"); }   /* md-sim-82 */
     /* md-sim-71: Yukawa with all-pairs (minimum image) or Ewald only; no virial yet */
     if (p->yukawa_kappa < 0.0) { in_error(); fprintf(stderr, "Error: yukawa_kappa must be >= 0 (kappa r0; 0 = Coulomb)\n"); }
     if (p->yukawa_kappa > 0.0 && p->force_method != FORCE_ALLPAIRS && p->force_method != FORCE_EWALD) {
@@ -528,6 +568,37 @@ int read_params(const char *filename, SimParams *p)
                             "0 < 3 posopt_sample <= posopt_window, posopt_cycle > 0, posopt_z > 0, "
                             "2 <= posopt_cycles_min <= posopt_cycles_max (or both 0: no stage 2)\n");
         }
+    }
+
+    /* md-sim-83: species_power */
+    if (p->species_power) {
+        if (p->species_power_interval <= 0) { in_error(); fprintf(stderr, "Error: species_power=on needs species_power_interval > 0 (steps)\n"); }
+        if (p->num_species < 2) { in_error(); fprintf(stderr, "Error: species_power=on needs num_species >= 2\n"); }
+        for (int k = 0; k < p->species_power_npair; k++) {
+            int a = p->species_power_pair[k][0], b = p->species_power_pair[k][1];
+            if (a < 0 || b < 0 || a >= p->num_species || b >= p->num_species || a == b) {
+                in_error(); fprintf(stderr, "Error: species_power_pairs: pair %d-%d needs two different species below num_species=%d\n", a, b, p->num_species);
+            }
+        }
+    }
+
+    /* md-sim-84: box_aspect, kmodes (docs/BOX_ASPECT.txt, docs/KMODES.txt) */
+    if (p->box_aspect < 1 || p->box_aspect > 4096) {
+        in_error(); fprintf(stderr, "Error: box_aspect=%d must be an integer 1..4096 (L_z / L_x)\n", p->box_aspect);
+    } else if (p->box_aspect > 1) {
+        const char *why = NULL;
+        if (p->gr_count > 0)                  why = "gr_steps (g(r) assumes a cubic box)";
+        else if (p->entropy)                  why = "entropy=on";
+        else if (p->posopt)                   why = "posopt";
+        else if (p->dump_interval > 0 && (p->dump_format == DUMP_FORTRAN || p->dump_format == DUMP_BOTH)) why = "dump_format=fortran or both";
+        else if (p->init_mode == INIT_FROM_FORTRAN_DUMP) why = "init_mode=fortran_dump";
+        else if (p->gpu_count > 1)            why = "gpu_count > 1";
+        else if (p->backend == BACKEND_GPU && p->force_method != FORCE_EWALD && p->force_method != FORCE_FMM) why = "backend=gpu with force_method allpairs or images (on the GPU only Ewald and FMM take a box_aspect; use backend=cpu)";
+        if (why) { in_error(); fprintf(stderr, "Error: box_aspect=%d > 1 does not work with %s in this version (docs/BOX_ASPECT.txt)\n", p->box_aspect, why); }
+    }
+    if (p->kmodes) {
+        if (p->kmodes_interval <= 0) { in_error(); fprintf(stderr, "Error: kmodes=on needs kmodes_interval > 0 (steps)\n"); }
+        if (p->kmodes_m < 1 || p->kmodes_m > 4096) { in_error(); fprintf(stderr, "Error: kmodes_m=%d must be 1..4096\n", p->kmodes_m); }
     }
 
     /* md-sim-69: rows between energy steps carry no potential energy, so energy steps must be output rows */

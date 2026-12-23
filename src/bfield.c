@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include "bfield.h"
 #include "rundir.h"
+#include "force_core.h"   /* md-sim-84: md_box_volume */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -18,7 +19,7 @@ int resolve_bfield(SimParams *p, const ParticleSystem *ps)
         fprintf(stderr, "Error: give either bfield or bfield_beta, not both\n");
         return -1;
     }
-    double L = p->box_length, n = ps->n / (L * L * L);
+    double L = p->box_length, n = ps->n / md_box_volume(L);   /* md-sim-84: L x L x K L */
     double z0 = p->species[0].charge, m0 = p->species[0].mass;
     if (ps->n > 0) { z0 = ps->charge[0]; m0 = ps->mass[0]; }
     double wp = sqrt(4.0 * M_PI * n * p->gamma * z0 * z0 / m0);

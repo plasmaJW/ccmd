@@ -86,7 +86,17 @@ typedef struct {
      * sorted particle k to fsort[4k .. 4k+3] (fx, fy, fz, pe) instead of fx[perm_s[k]] ...; the GPU that
      * owns the whole state gathers the slices and scatters them (same values). NULL: one GPU, CPU code. */
     double *fsort;
+    /* md-sim-85 (docs/BOX_ASPECT.txt): box L x L x K L made of K cubic roots along z. Level l has
+     * 2^l x 2^l x K 2^l cells, index (ix 2^l + iy) K 2^l + iz; the far field between roots goes through
+     * T + delta nc2, delta = (t - s) mod K. Positions along z are fractions of Lz = K L (fixed point too).
+     * K = 0 or 1: the cubic code, operation for operation. */
+    int K;
+    double Lz;
+    float scale64z, Lzf, invLzf, scale40z;    /* z versions of scale64, Lf, invLf, scale40 */
 } FmmDev;
+
+FMM_HD int fmmg_K(const FmmDev *d) { return d->K > 1 ? d->K : 1; }
+FMM_HD double fmmg_Lz(const FmmDev *d) { return d->K > 1 ? d->Lz : d->L; }
 
 FMM_HD int fmmg_wrap(int i, int n) { i %= n; return i < 0 ? i + n : i; }
 
@@ -95,15 +105,18 @@ FMM_HD void fmmg_keys(const FmmDev *d, int i)
 {
     double x[3] = { d->x[i], d->y[i], d->z[i] };
     int c[3];
+    const int nsz = d->nside * fmmg_K(d);
     for (int a = 0; a < 3; a++) {
-        if (d->periodic) { x[a] -= d->L * floor(x[a] / d->L); if (x[a] >= d->L) x[a] -= d->L; }
+        const double Lw = a < 2 ? d->L : fmmg_Lz(d);
+        const int na = a < 2 ? d->nside : nsz;
+        if (d->periodic) { x[a] -= Lw * floor(x[a] / Lw); if (x[a] >= Lw) x[a] -= Lw; }
         else x[a] -= d->ub[3 * d->n + a];          /* free space: origin stored after the n positions */
         c[a] = (int)(x[a] / d->hleaf);
-        if (c[a] >= d->nside) c[a] = d->nside - 1;
+        if (c[a] >= na) c[a] = na - 1;
         if (c[a] < 0) c[a] = 0;
         d->ub[3 * i + a] = x[a];
     }
-    d->key[i] = (c[0] * d->nside + c[1]) * d->nside + c[2];
+    d->key[i] = (c[0] * d->nside + c[1]) * nsz + c[2];
     d->perm[i] = i;
 }
 
@@ -113,8 +126,8 @@ FMM_HD void fmmg_gather(const FmmDev *d, int k)
     d->u[3 * k] = d->ub[3 * i]; d->u[3 * k + 1] = d->ub[3 * i + 1]; d->u[3 * k + 2] = d->ub[3 * i + 2];
     d->qs[k] = d->q[i];
     if (d->periodic) {
-        double inv = 1.0 / d->L;
-        for (int a = 0; a < 3; a++) d->X[3 * k + a] = md_fix64(d->u[3 * k + a], inv);
+        double inv = 1.0 / d->L, invz = 1.0 / fmmg_Lz(d);
+        for (int a = 0; a < 3; a++) d->X[3 * k + a] = md_fix64(d->u[3 * k + a], a < 2 ? inv : invz);
     }
 }
 
@@ -169,9 +182,10 @@ FMM_HD void fmmg_store(fmm_c *A, int n, int m, double re, double im)
     if (m > 0) { double s = (m & 1) ? -1.0 : 1.0; A[FMM_IDX(n, -m)].re = s * re; A[FMM_IDX(n, -m)].im = -s * im; }
 }
 
-FMM_HD void fmmg_cell_xyz(int c, int nl, int *t)
+/* md-sim-85: nlz cells along z (K nl) */
+FMM_HD void fmmg_cell_xyz(int c, int nl, int nlz, int *t)
 {
-    t[0] = c / (nl * nl); t[1] = (c / nl) % nl; t[2] = c % nl;
+    t[0] = c / (nl * nlz); t[1] = (c / nlz) % nl; t[2] = c % nlz;
 }
 
 /* ---- P2M: coefficient th (m >= 0) of leaf c ---- */
@@ -179,7 +193,7 @@ FMM_HD void fmmg_p2m(const FmmDev *d, int c, int th)
 {
     int n, m, ix[3];
     fmmg_half_nm(th, &n, &m);
-    fmmg_cell_xyz(c, d->nside, ix);
+    fmmg_cell_xyz(c, d->nside, d->nside * fmmg_K(d), ix);
     double cc[3] = { (ix[0] + 0.5) * d->hleaf, (ix[1] + 0.5) * d->hleaf, (ix[2] + 0.5) * d->hleaf };
     double sr = 0.0, si = 0.0;
     for (int k = d->leaf_start[c]; k < d->leaf_start[c + 1]; k++) {
@@ -192,14 +206,14 @@ FMM_HD void fmmg_p2m(const FmmDev *d, int c, int th)
 /* ---- M2M: coefficient th (m >= 0) of parent cell c at level l (children at l + 1) ---- */
 FMM_HD void fmmg_m2m(const FmmDev *d, int l, int c, int th)
 {
-    int n, m, ix[3], nl = 1 << l, n2 = 2 * nl, P2 = 2 * d->p + 1;
+    int n, m, ix[3], nl = 1 << l, n2 = 2 * nl, P2 = 2 * d->p + 1, nlz = nl * fmmg_K(d), n2z = 2 * nlz;
     fmmg_half_nm(th, &n, &m);
-    fmmg_cell_xyz(c, nl, ix);
+    fmmg_cell_xyz(c, nl, nlz, ix);
     const double *rs = d->rs + (size_t)(l + 1) * P2;          /* child side ^ degree */
     double sr = 0.0, si = 0.0;
     for (int b = 0; b < 8; b++) {
         int bx = (b >> 2) & 1, by = (b >> 1) & 1, bz = b & 1;
-        int cc = ((2 * ix[0] + bx) * n2 + (2 * ix[1] + by)) * n2 + (2 * ix[2] + bz);
+        int cc = ((2 * ix[0] + bx) * n2 + (2 * ix[1] + by)) * n2z + (2 * ix[2] + bz);
         const fmm_c *Mc = d->M + (size_t)(d->lev_off[l + 1] + cc) * d->nc;
         const fmm_c *R = d->Rtab + (size_t)b * d->nc;
         for (int k = 0; k <= n; k++)
@@ -215,24 +229,29 @@ FMM_HD void fmmg_m2m(const FmmDev *d, int l, int c, int th)
     fmmg_store(d->M + (size_t)(d->lev_off[l] + c) * d->nc, n, m, sr, si);
 }
 
-/* ---- root local expansion: coefficient th (l >= 0) ---- */
-FMM_HD void fmmg_root(const FmmDev *d, int th)
+/* ---- root local expansion: coefficient th (l >= 0) of root rt (md-sim-85: K roots; sources s = 0..K-1
+ * through T_{(rt - s) mod K}; K = 1 is the single sum of before) ---- */
+FMM_HD void fmmg_root(const FmmDev *d, int rt, int th)
 {
     fmm_c out = { 0.0, 0.0 };
     int k, l;
     fmmg_half_nm(th, &k, &l);
     if (d->periodic) {
+        const int K = fmmg_K(d);
         double sr = 0.0, si = 0.0;
-        for (int n = 0; n <= d->p; n++)
-            for (int m = -n; m <= n; m++) {
-                fmm_c a = d->M[FMM_IDX(n, m)], b = d->T[FMM_IDX(n + k, m - l)];
-                sr += a.re * b.re - a.im * b.im;
-                si += a.re * b.im + a.im * b.re;
-            }
+        for (int sroot = 0; sroot < K; sroot++) {
+            const fmm_c *Ms = d->M + (size_t)sroot * d->nc, *T = d->T + (size_t)((rt - sroot + K) % K) * d->nc2;
+            for (int n = 0; n <= d->p; n++)
+                for (int m = -n; m <= n; m++) {
+                    fmm_c a = Ms[FMM_IDX(n, m)], b = T[FMM_IDX(n + k, m - l)];
+                    sr += a.re * b.re - a.im * b.im;
+                    si += a.re * b.im + a.im * b.re;
+                }
+        }
         double s = ((k + l) & 1) ? -1.0 : 1.0;
         out.re = s * sr; out.im = s * si;
     }
-    fmmg_store(d->Lc, k, l, out.re, out.im);
+    fmmg_store(d->Lc + (size_t)rt * d->nc, k, l, out.re, out.im);
 }
 
 /* ---- M2L + L2L, coefficient th (l >= 0) of target cell c at level l >= 1 ----
@@ -247,9 +266,9 @@ FMM_HD void fmmg_root(const FmmDev *d, int th)
 
 FMM_HD void fmmg_m2l_part(const FmmDev *d, int l, int c, int th, int g, int G, double *outr, double *outi)
 {
-    int k, ll, tc[3], nl = 1 << l, P2 = 2 * d->p + 1, ws = d->ws, R = 2 * ws + 1, S = d->ns_off;
+    int k, ll, tc[3], nl = 1 << l, P2 = 2 * d->p + 1, ws = d->ws, R = 2 * ws + 1, S = d->ns_off, nlz = nl * fmmg_K(d);
     fmmg_half_nm(th, &k, &ll);
-    fmmg_cell_xyz(c, nl, tc);
+    fmmg_cell_xyz(c, nl, nlz, tc);
     const double *is = d->is + (size_t)l * P2;
     double br = 0.0, bi = 0.0;
     int q = -1;
@@ -262,12 +281,13 @@ FMM_HD void fmmg_m2l_part(const FmmDev *d, int l, int c, int th, int g, int G, d
             if (o[0] <= ws && o[0] >= -ws && o[1] <= ws && o[1] >= -ws && o[2] <= ws && o[2] >= -ws) continue;
             int s[3], out = 0;
             for (int a = 0; a < 3; a++) {
+                const int na = a < 2 ? nl : nlz;
                 s[a] = tc[a] + o[a];
-                if (d->periodic) s[a] = fmmg_wrap(s[a], nl);
-                else if (s[a] < 0 || s[a] >= nl) out = 1;
+                if (d->periodic) s[a] = fmmg_wrap(s[a], na);
+                else if (s[a] < 0 || s[a] >= na) out = 1;
             }
             if (out) continue;
-            size_t cell = (size_t)(d->lev_off[l] + (s[0] * nl + s[1]) * nl + s[2]) * d->nc;
+            size_t cell = (size_t)(d->lev_off[l] + (s[0] * nl + s[1]) * nlz + s[2]) * d->nc;
             size_t ioff = (size_t)(((o[0] + R) * S + (o[1] + R)) * S + (o[2] + R)) * d->nc2;
             if (d->mixed_m2l) {
                 /* FP32: normalized multipoles (h^-n folded in), unit table, h^-(k+1) applied in finish.
@@ -303,13 +323,13 @@ FMM_HD void fmmg_m2l_part(const FmmDev *d, int l, int c, int th, int g, int G, d
 /* br, bi: the interaction-list sum (all groups); adds L2L from the parent and stores */
 FMM_HD void fmmg_m2l_finish(const FmmDev *d, int l, int c, int th, double br, double bi)
 {
-    int k, ll, tc[3], nl = 1 << l, np = nl / 2, P2 = 2 * d->p + 1;
+    int k, ll, tc[3], nl = 1 << l, np = nl / 2, P2 = 2 * d->p + 1, nlz = nl * fmmg_K(d), npz = np * fmmg_K(d);
     fmmg_half_nm(th, &k, &ll);
-    fmmg_cell_xyz(c, nl, tc);
+    fmmg_cell_xyz(c, nl, nlz, tc);
     int pb = ((tc[0] & 1) << 2) | ((tc[1] & 1) << 1) | (tc[2] & 1);
     /* L2L: L'_k^l = sum_{n>=k,m} L_n^m R_{n-k}^{m-l}(c' - c), c' - c = (b - 1/2) h_l */
     const double *rs = d->rs + (size_t)l * P2, *is = d->is + (size_t)l * P2;
-    int pc = ((tc[0] / 2) * np + tc[1] / 2) * np + tc[2] / 2;
+    int pc = ((tc[0] / 2) * np + tc[1] / 2) * npz + tc[2] / 2;
     const fmm_c *Lp = d->Lc + (size_t)(d->lev_off[l - 1] + pc) * d->nc;
     const fmm_c *Rb = d->Rtab + (size_t)pb * d->nc;
     double ar = 0.0, ai = 0.0;
@@ -339,11 +359,17 @@ FMM_HD void fmmg_mf(const FmmDev *d, int l, int c, int t)
 }
 
 /* ---- periodic background: per-leaf partial sums, then the total ---- */
+/* md-sim-85: every particle is measured from the centre of its own root, z centre (r + 1/2) L,
+ * r = leaf z index / nside (K = 1: the box centre, as before) */
+FMM_HD double fmmg_root_zc(const FmmDev *d, int c)
+{
+    return ((c % (d->nside * fmmg_K(d))) / d->nside + 0.5) * d->L;
+}
 FMM_HD void fmmg_bgleaf(const FmmDev *d, int c)
 {
-    double s[5] = { 0, 0, 0, 0, 0 }, h = 0.5 * d->L;
+    double s[5] = { 0, 0, 0, 0, 0 }, h = 0.5 * d->L, hz = fmmg_root_zc(d, c);
     for (int k = d->leaf_start[c]; k < d->leaf_start[c + 1]; k++) {
-        double q = d->qs[k], x = d->u[3 * k] - h, y = d->u[3 * k + 1] - h, z = d->u[3 * k + 2] - h;
+        double q = d->qs[k], x = d->u[3 * k] - h, y = d->u[3 * k + 1] - h, z = d->u[3 * k + 2] - hz;
         s[0] += q; s[1] += q * x; s[2] += q * y; s[3] += q * z; s[4] += q * (x * x + y * y + z * z);
     }
     for (int a = 0; a < 5; a++) d->bg[5 * c + a] = s[a];
@@ -360,7 +386,7 @@ FMM_HD void fmmg_bgtotal(const FmmDev *d)
 FMM_HD void fmmg_l2p(const FmmDev *d, int k, fmm_c *W)
 {
     int c = d->key_s[k], ix[3];
-    fmmg_cell_xyz(c, d->nside, ix);
+    fmmg_cell_xyz(c, d->nside, d->nside * fmmg_K(d), ix);
     const double *x = d->u + 3 * k;
     const fmm_c *Lt = d->Lc + (size_t)(d->lev_off[d->lev] + c) * d->nc;
     double ph, g[3];
@@ -368,8 +394,8 @@ FMM_HD void fmmg_l2p(const FmmDev *d, int k, fmm_c *W)
             d->p, &ph, g, W);
     if (d->periodic) {
         const double *B = d->bg + 5 * d->nleaf;
-        double h = 0.5 * d->L, y[3] = { x[0] - h, x[1] - h, x[2] - h };
-        double cb = 2.0 * M_PI / (3.0 * d->L * d->L * d->L);
+        double h = 0.5 * d->L, y[3] = { x[0] - h, x[1] - h, x[2] - fmmg_root_zc(d, c) };
+        double cb = 2.0 * M_PI / (3.0 * d->L * d->L * fmmg_Lz(d));
         ph += cb * (B[0] * (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]) - 2.0 * (y[0] * B[1] + y[1] * B[2] + y[2] * B[3]) + B[4]);
         for (int a = 0; a < 3; a++) g[a] += 2.0 * cb * (B[0] * y[a] - B[1 + a]);
     }
@@ -400,14 +426,14 @@ FMM_HD void fmmg_p2p_tile64(const double *sx, const double *sy, const double *sz
 }
 
 FMM_HD void fmmg_p2p_tile32(const uint64_t *sX, const uint64_t *sY, const uint64_t *sZ, int stride, const double *sq,
-                            int m, int j0, int k, int self, const uint64_t *Xi, float qg, float scale,
+                            int m, int j0, int k, int self, const uint64_t *Xi, float qg, float scale, float scalez,
                             float rmin2f, float inv_rmin2f, float *pf)
 {
     float fx = 0.0f, fy = 0.0f, fz = 0.0f;
     for (int jj = 0; jj < m; jj++) {
         if (self && j0 + jj == k) continue;
         float dx = md_fixdiff_f(Xi[0], sX[jj * stride], scale), dy = md_fixdiff_f(Xi[1], sY[jj * stride], scale),
-              dz = md_fixdiff_f(Xi[2], sZ[jj * stride], scale);
+              dz = md_fixdiff_f(Xi[2], sZ[jj * stride], scalez);   /* md-sim-85: fraction of Lz */
         float r2 = dx * dx + dy * dy + dz * dz;
         float ff = md_softcore_factor_f(r2, rmin2f, inv_rmin2f, qg * (float)sq[jj]);
         fx += ff * dx; fy += ff * dy; fz += ff * dz;
@@ -443,7 +469,8 @@ FMM_HD void fmmg_p2p_tile32s(const uint64_t *sX, const uint64_t *sY, const uint6
         if (self && j0 + jj == k) continue;
         float dx = fmmg_imgdiff_f(Xi[0], sX[jj * stride], shL[0], d->scale64, d->scale40, d->Lf, d->invLf);
         float dy = fmmg_imgdiff_f(Xi[1], sY[jj * stride], shL[1], d->scale64, d->scale40, d->Lf, d->invLf);
-        float dz = fmmg_imgdiff_f(Xi[2], sZ[jj * stride], shL[2], d->scale64, d->scale40, d->Lf, d->invLf);
+        float dz = d->K > 1 ? fmmg_imgdiff_f(Xi[2], sZ[jj * stride], shL[2], d->scale64z, d->scale40z, d->Lzf, d->invLzf)
+                            : fmmg_imgdiff_f(Xi[2], sZ[jj * stride], shL[2], d->scale64, d->scale40, d->Lf, d->invLf);
         float r2 = dx * dx + dy * dy + dz * dz;
         float ff = md_softcore_factor_f(r2, rmin2f, inv_rmin2f, qg * (float)sq[jj]);
         fx += ff * dx; fy += ff * dy; fz += ff * dz;
@@ -475,15 +502,16 @@ FMM_HD void fmmg_p2p_range(int ws, int split, int s, int *q0, int *q1)
 /* near-block neighbour o (ox,oy,oz) of leaf c: source leaf, image shift; 0 if outside (free space) */
 FMM_HD int fmmg_neighbour(const FmmDev *d, int c, int ox, int oy, int oz, int *sc, double *sh)
 {
-    int t[3], o[3] = { ox, oy, oz }, s[3], ns = d->nside;
-    fmmg_cell_xyz(c, ns, t);
+    int t[3], o[3] = { ox, oy, oz }, s[3], ns = d->nside, nsz = d->nside * fmmg_K(d);
+    fmmg_cell_xyz(c, ns, nsz, t);
     for (int a = 0; a < 3; a++) {
+        const int na = a < 2 ? ns : nsz;
         s[a] = t[a] + o[a];
-        if (d->periodic) s[a] = fmmg_wrap(s[a], ns);
-        else if (s[a] < 0 || s[a] >= ns) return 0;
+        if (d->periodic) s[a] = fmmg_wrap(s[a], na);
+        else if (s[a] < 0 || s[a] >= na) return 0;
         sh[a] = (t[a] + o[a] - s[a]) * d->hleaf;
     }
-    *sc = (s[0] * ns + s[1]) * ns + s[2];
+    *sc = (s[0] * ns + s[1]) * nsz + s[2];
     return 1;
 }
 

@@ -15,18 +15,25 @@ int fmmg_auto_level(int n, int leaf_target)
 
 int fmmg_build_tables(FmmTables *t, int p, int ws, int periodic, double L, int lev)
 {
-    t->p = p; t->ws = ws; t->lev = lev;
+    return fmmg_build_tables_box(t, p, ws, periodic, L, 1, lev);
+}
+
+/* md-sim-85: K cubic roots along z (box L x L x K L); K lattice tensors, K x 8^l cells at level l */
+int fmmg_build_tables_box(FmmTables *t, int p, int ws, int periodic, double L, int K, int lev)
+{
+    if (K < 1 || (K > 1 && !periodic)) return -1;
+    t->p = p; t->ws = ws; t->lev = lev; t->K = K;
     t->nc = FMM_NC(p); t->nc2 = FMM_NC(2 * p);
     t->ns_off = 4 * ws + 3;
     t->lev_off = malloc(sizeof(int) * (lev + 2));
     int tot = 0;
-    for (int l = 0; l <= lev; l++) { t->lev_off[l] = tot; tot += 1 << (3 * l); }
+    for (int l = 0; l <= lev; l++) { t->lev_off[l] = tot; tot += K * (1 << (3 * l)); }
     t->lev_off[lev + 1] = tot;
     t->nc_total = tot;
     t->Rtab = malloc(sizeof(fmm_c) * 8 * t->nc);
     size_t noff = (size_t)t->ns_off * t->ns_off * t->ns_off;
     t->Itab = calloc(noff * t->nc2, sizeof(fmm_c));
-    t->T = calloc(t->nc2, sizeof(fmm_c));
+    t->T = calloc((size_t)t->nc2 * K, sizeof(fmm_c));
     t->rs = malloc(sizeof(double) * (lev + 1) * (2 * p + 1));
     t->is = malloc(sizeof(double) * (lev + 1) * (2 * p + 1));
     if (!t->lev_off || !t->Rtab || !t->Itab || !t->T || !t->rs || !t->is) return -1;
@@ -40,7 +47,14 @@ int fmmg_build_tables(FmmTables *t, int p, int ws, int periodic, double L, int l
     t->Itf = malloc(sizeof(fmm_cf) * noff * t->nc2);
     if (!t->Itf) return -1;
     for (size_t i = 0; i < noff * (size_t)t->nc2; i++) { t->Itf[i].re = (float)t->Itab[i].re; t->Itf[i].im = (float)t->Itab[i].im; }
-    if (periodic && fmm_lattice_tensor(2 * p, ws, L, 0.0, t->T, NULL)) return -1;
+    if (periodic && K == 1 && fmm_lattice_tensor(2 * p, ws, L, 0.0, t->T, NULL)) return -1;
+    if (periodic && K > 1) {
+        int bad = 0;
+        #pragma omp parallel for schedule(dynamic, 1) reduction(+:bad)
+        for (int dl = 0; dl < K; dl++)
+            bad += fmm_lattice_tensor_box(2 * p, ws, L, K, dl, 0.0, t->T + (size_t)dl * t->nc2, NULL) != 0;
+        if (bad) return -1;
+    }
     fmmg_level_scales(t, L);
     return 0;
 }

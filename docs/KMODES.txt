@@ -1,0 +1,44 @@
+kmodes.csv: Fourier modes along z (md-sim-84)
+=============================================
+
+Keys
+  kmodes=on|off          default off
+  kmodes_m=<M>           modes m = 1 .. M, k = 2 pi m / L_z (L_z = box_aspect x box_length); default 10, at most 4096
+  kmodes_interval=<n>    sample every n steps (global step grid, like output_interval); required when on
+  Works for any box (box_aspect = 1 included), any force method and backend.
+
+Definitions (species s, N_s particles, w_i = v_i - U_s, U_s = mean velocity of species s at the sample)
+  c_i = cos(k z_i) for the _c columns, sin(k z_i) for the _s columns:
+    n_k      = (2/N_s) sum c_i
+    u_k      = (2/N_s) sum w_i c_i                          (ux, uy, uz)
+    Tpar_k   = (2/N_s) sum m w_z^2 c_i
+    Tperp_k  = (2/N_s) sum (m/2)(w_x^2 + w_y^2) c_i
+    pixz_k   = (2/N_s) sum m w_x w_z c_i,   piyz_k = (2/N_s) sum m w_y w_z c_i
+    q_k      = (2/N_s) sum (m/2) w^2 w c_i                  (qx, qy, qz)
+    r_k      = (2/N_s) sum (m/2) w^2 w^2 w c_i              (rx, ry, rz)
+  With n(z) = n0 (1 + delta cos k z) the density column is n_c = delta.
+  The other columns are density-weighted: e.g. for a temperature T(z) = T0 (1 + eps cos k z) and the density above,
+  Tpar_c = T0 (delta + eps) to first order. The local temperature amplitude is Tpar_k - T0 n_k (in the analysis).
+  w is measured from the species mean velocity of the whole box, so a flow u(z) is part of w: q_k and r_k then
+  carry the convected parts (for a Maxwellian with flow amplitude A at T: q_x = (5/2) A T, r_x = (35/2) A T^2).
+
+Columns (one row per step, species and m)
+  step, time, species, m, k, N_s, Ux, Uy, Uz,
+  n_c, n_s, ux_c, ux_s, uy_c, uy_s, uz_c, uz_s, Tpar_c, Tpar_s, Tperp_c, Tperp_s, pixz_c, pixz_s, piyz_c, piyz_s,
+  qx_c, qx_s, qy_c, qy_s, qz_c, qz_s, rx_c, rx_s, ry_c, ry_s, rz_c, rz_s
+  Positions and velocities (k, U, u) are in code units. Every mass-weighted column (Tpar, Tperp, pi, q, r) is multiplied
+  once by temperature_report_scale (gamma mode: 2, so Tpar and Tperp are in the reported temperature unit kT0; for
+  pi, q, r the same factor stands for one power of the energy). %.12e.
+
+Cost
+  O(N M) per sample on the host (one pass over the particles, cos/sin by recurrence, exact every 32 modes);
+  on the GPU one download of positions and velocities per sample. N = 10^6, M = 10: tens of ms.
+
+Checks (make test)
+  tests/test_kmodes.c: a synthetic state (N = 400000, box 1 x 1 x 8) with density, flow and temperature waves gives
+  the amplitudes above within 5 standard errors.
+  tests/test_box_aspect_run.sh: continuation through restart.in gives an identical kmodes.csv; a recomputation from a
+  checkpoint state file with numpy agrees to 4e-13.
+
+Continuations
+  kmodes.csv is opened for appending and trimmed after the checkpoint step like the other CSV files.

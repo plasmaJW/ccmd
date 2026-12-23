@@ -29,12 +29,14 @@ static double urand(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; retur
 static double g_abs_pe;
 static int g_force_split = 0;   /* > 0: use this p2p_split instead of the automatic one */
 static int g_m2l_old = 0;       /* md-sim-69: 1 = M2L + L2L per level (md-sim-68 k_m2l), 0 = k_m2l_all then k_l2l */
+static int g_K = 1;             /* md-sim-85: roots along z (box L x L x K L) */
 static double emu_run(const ParticleSystem *ps, int p, int ws, int periodic, double L, int lev,
                       double rmin2, double gamma, Vec3 *F, int mixed)
 {
     int n = ps->n;
     FmmTables tb;
-    if (periodic) fmmg_build_tables(&tb, p, ws, 1, L, lev);
+    const int K = periodic ? g_K : 1;
+    if (periodic) fmmg_build_tables_box(&tb, p, ws, 1, L, K, lev);
     double org[3] = { 0, 0, 0 };
     if (!periodic) {   /* host computes the bounding cube, as fmm_cpu.c */
         double lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
@@ -50,8 +52,11 @@ static double emu_run(const ParticleSystem *ps, int p, int ws, int periodic, dou
     FmmDev d;
     memset(&d, 0, sizeof(d));
     d.n = n; d.p = p; d.ws = ws; d.periodic = periodic; d.lev = lev; d.nside = 1 << lev;
-    d.nleaf = d.nside * d.nside * d.nside; d.nc = tb.nc; d.nc2 = tb.nc2; d.ns_off = tb.ns_off; d.nc_total = tb.nc_total;
+    d.nleaf = d.nside * d.nside * d.nside * K; d.nc = tb.nc; d.nc2 = tb.nc2; d.ns_off = tb.ns_off; d.nc_total = tb.nc_total;
     d.L = L; d.hleaf = L / d.nside;
+    d.K = K; d.Lz = L * K;
+    d.scale64z = (float)(d.Lz * MD_TWO_POW_M64); d.Lzf = (float)d.Lz; d.invLzf = (float)(1.0 / d.Lz);
+    d.scale40z = (float)(d.Lz / 16777216.0);
     double *x = malloc(sizeof(double) * n), *y = malloc(sizeof(double) * n), *z = malloc(sizeof(double) * n);
     for (int i = 0; i < n; i++) { x[i] = ps->pos[i].x; y[i] = ps->pos[i].y; z[i] = ps->pos[i].z; }
     d.x = x; d.y = y; d.z = z; d.q = ps->charge;
@@ -89,17 +94,17 @@ static double emu_run(const ParticleSystem *ps, int p, int ws, int periodic, dou
     for (int c = 0; c <= d.nleaf; c++) fmmg_leafstart(&d, c);
     int nh = FMM_NH(p);
     for (int c = 0; c < d.nleaf; c++) for (int t = 0; t < nh; t++) fmmg_p2m(&d, c, t);
-    for (int l = lev - 1; l >= 0; l--) for (int c = 0; c < (1 << (3 * l)); c++) for (int t = 0; t < nh; t++) fmmg_m2m(&d, l, c, t);
-    if (d.mixed_m2l) for (int l = 1; l <= lev; l++) for (int c = 0; c < (1 << (3 * l)); c++) for (int t = 0; t < d.nc; t++) fmmg_mf(&d, l, c, t);
-    for (int t = 0; t < nh; t++) fmmg_root(&d, t);
-    if (g_m2l_old) for (int l = 1; l <= lev; l++) for (int c = 0; c < (1 << (3 * l)); c++) for (int t = 0; t < nh; t++) {
+    for (int l = lev - 1; l >= 0; l--) for (int c = 0; c < (K << (3 * l)); c++) for (int t = 0; t < nh; t++) fmmg_m2m(&d, l, c, t);
+    if (d.mixed_m2l) for (int l = 1; l <= lev; l++) for (int c = 0; c < (K << (3 * l)); c++) for (int t = 0; t < d.nc; t++) fmmg_mf(&d, l, c, t);
+    for (int rt = 0; rt < K; rt++) for (int t = 0; t < nh; t++) fmmg_root(&d, rt, t);
+    if (g_m2l_old) for (int l = 1; l <= lev; l++) for (int c = 0; c < (K << (3 * l)); c++) for (int t = 0; t < nh; t++) {
         const int G = FMM_M2L_GROUPS;          /* as k_m2l: G partial sums, added in order */
         double pr[FMM_M2L_GROUPS], pi[FMM_M2L_GROUPS], br = 0.0, bi = 0.0;
         for (int g = 0; g < G; g++) fmmg_m2l_part(&d, l, c, t, g, G, &pr[g], &pi[g]);
         for (int g = 0; g < G; g++) { br += pr[g]; bi += pi[g]; }
         fmmg_m2l_finish(&d, l, c, t, br, bi);
     } else {   /* md-sim-69, as k_m2l_all (all levels; raw sums in Lc's own slots) then k_l2l level by level */
-        for (int l = lev; l >= 1; l--) for (int c = 0; c < (1 << (3 * l)); c++) for (int t = 0; t < nh; t++) {
+        for (int l = lev; l >= 1; l--) for (int c = 0; c < (K << (3 * l)); c++) for (int t = 0; t < nh; t++) {
             const int G = FMM_M2L_GROUPS;
             double pr[FMM_M2L_GROUPS], pi[FMM_M2L_GROUPS], br = 0.0, bi = 0.0;
             for (int g = 0; g < G; g++) fmmg_m2l_part(&d, l, c, t, g, G, &pr[g], &pi[g]);
@@ -109,7 +114,7 @@ static double emu_run(const ParticleSystem *ps, int p, int ws, int periodic, dou
             fmm_c *Lo = d.Lc + (size_t)(d.lev_off[l] + c) * d.nc;
             Lo[FMM_IDX(k, ll)].re = br; Lo[FMM_IDX(k, ll)].im = bi;
         }
-        for (int l = 1; l <= lev; l++) for (int c = 0; c < (1 << (3 * l)); c++) for (int t = 0; t < nh; t++) {
+        for (int l = 1; l <= lev; l++) for (int c = 0; c < (K << (3 * l)); c++) for (int t = 0; t < nh; t++) {
             int k, ll;
             fmmg_half_nm(t, &k, &ll);
             const fmm_c v = d.Lc[(size_t)(d.lev_off[l] + c) * d.nc + FMM_IDX(k, ll)];
@@ -138,7 +143,8 @@ static double emu_run(const ParticleSystem *ps, int p, int ws, int periodic, dou
                         if (d.mixed_p2p == 1) {
                             float pf[3];
                             fmmg_p2p_tile32(d.X + 3 * j0, d.X + 3 * j0 + 1, d.X + 3 * j0 + 2, 3, d.qs + j0, m, j0, k, self,
-                                            d.X + 3 * k, (float)(gamma * d.qs[k]), d.scale64, (float)rmin2, (float)(1.0 / rmin2), pf);
+                                            d.X + 3 * k, (float)(gamma * d.qs[k]), d.scale64, K > 1 ? d.scale64z : d.scale64,
+                                            (float)rmin2, (float)(1.0 / rmin2), pf);
                             f[0] += pf[0]; f[1] += pf[1]; f[2] += pf[2];
                         } else if (d.mixed_p2p == 2) {
                             float pf[3];
@@ -177,7 +183,7 @@ static void compare(const char *name, ParticleSystem *ps, int p, int ws, int per
     double ue2 = emu_run(ps, p, ws, periodic, L, lev, rmin2, gamma, Fe2, 0);
     g_m2l_old = 0;
     FmmCtx f; double uc;
-    fmm_init(&f, n, p, ws, periodic, L, lev, 0);
+    fmm_init_box(&f, n, p, ws, periodic, L, periodic ? g_K : 1, lev, 0);
     fmm_compute(&f, ps, Fc, rmin2, gamma, &uc);
     fmm_free(&f);
     double e2 = 0, s2 = 0; int same = (ue == ue2);
@@ -187,7 +193,7 @@ static void compare(const char *name, ParticleSystem *ps, int p, int ws, int per
         if (memcmp(&Fe[i], &Fe2[i], sizeof(Vec3))) same = 0;
     }
     char buf[128];
-    snprintf(buf, sizeof buf, "%s p=%d ws=%d lev=%d: force rel RMS (emulated GPU vs fmm_cpu)", name, p, ws, lev);
+    snprintf(buf, sizeof buf, "%s K=%d p=%d ws=%d lev=%d: force rel RMS (emulated GPU vs fmm_cpu)", name, periodic ? g_K : 1, p, ws, lev);
     check(buf, sqrt(e2 / s2), 1e-12);
     /* the energy is a sum of large cancelling parts (periodic: near block ~ +N/L,
      * c0 Q and background ~ -N/L): compare with the size of the parts,
@@ -215,7 +221,7 @@ static void compare_mixed(ParticleSystem *ps, int p, int ws, double L, int lev, 
     }
     char buf[128];
     int nside = 1 << lev;
-    snprintf(buf, sizeof buf, "mixed vs fp64, p=%d ws=%d lev=%d (P2P %s, M2L fp32): force rel RMS", p, ws, lev,
+    snprintf(buf, sizeof buf, "mixed vs fp64, K=%d p=%d ws=%d lev=%d (P2P %s, M2L fp32): force rel RMS", g_K, p, ws, lev,
              nside >= 2 * (ws + 1) ? "fixed-point fp32" : "fixed point + image index, fp32");
     check(buf, sqrt(e2 / s2), lim);
     free(Fm); free(Fd);
@@ -316,7 +322,28 @@ int main(int argc, char **argv)
                fmmg_p2p_split_count(n, 512, 2));
     }
     particle_system_free(&ps);
+    {   /* md-sim-85: box L x L x K L (K roots along z) against fmm_init_box, fp64 to rounding, mixed vs fp64 */
+        const int Ks[3] = { 2, 3, 8 };
+        for (int ik = 0; ik < 3; ik++) {
+            g_K = Ks[ik];
+            int nk = 500 * g_K; double Lk = cbrt(500.0);
+            ParticleSystem pk; particle_system_alloc(&pk, nk);
+            for (int i = 0; i < nk; i++) {
+                pk.pos[i].x = urand() * Lk; pk.pos[i].y = urand() * Lk; pk.pos[i].z = urand() * Lk * g_K;
+                pk.charge[i] = (i % 4 == 0) ? 2.0 : 1.0; pk.mass[i] = 1; pk.species_id[i] = i % 4 == 0;
+            }
+            pk.pos[1].x = pk.pos[0].x + 0.003; pk.pos[1].y = pk.pos[0].y; pk.pos[1].z = pk.pos[0].z;
+            pk.pos[2].z = -0.4 * Lk * g_K; pk.pos[3].z = 2.3 * Lk * g_K;                    /* unwrapped along z */
+            compare("box_aspect", &pk, 8, 2, 1, Lk, 1);
+            compare("box_aspect", &pk, 8, 2, 1, Lk, 0);
+            if (g_K == 3) { compare("box_aspect", &pk, 6, 1, 1, Lk, 2); compare("box_aspect", &pk, 8, 2, 1, Lk, 2); }
+            compare_mixed(&pk, 8, 2, Lk, 1, 2e-6);                                          /* small box: image index */
+            if (g_K == 3) compare_mixed(&pk, 8, 1, Lk, 2, 2e-6);                            /* fixed point (nside 4 >= 4) */
+            particle_system_free(&pk);
+        }
+        g_K = 1;
+    }
     if (fail) { printf("FAIL: emulated GPU FMM\n"); return 1; }
-    printf("PASS: emulated GPU FMM data flow == CPU reference FMM (periodic + free, ws 1/2, levels 0-3, split P2P), deterministic; mixed precision within 2e-6 (also small boxes)\n");
+    printf("PASS: emulated GPU FMM data flow == CPU reference FMM (periodic + free, ws 1/2, levels 0-3, split P2P, box_aspect 2/3/8), deterministic; mixed precision within 2e-6 (also small boxes)\n");
     return 0;
 }

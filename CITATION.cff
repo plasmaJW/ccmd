@@ -14,14 +14,17 @@ authors:
     given-names: Jeong-Young
   - family-names: Lee
     given-names: Min Uk
-version: "81"
-date-released: "2026-12-14"
+version: "88"
+date-released: "2026-12-24"
 license: GPL-3.0-or-later
 doi: 10.5281/zenodo.24591545
 identifiers:
   - type: doi
     value: 10.5281/zenodo.24591545
     description: "All versions (concept DOI)"
+  - type: doi
+    value: 10.5281/zenodo.25190725
+    description: "Version 81"
   - type: doi
     value: 10.5281/zenodo.24591546
     description: "Version 78"

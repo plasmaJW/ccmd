@@ -47,6 +47,8 @@ typedef struct {
     int *d_sp, *h_sp;          /* [n] species id */
     double *d_pe_sp, *h_pe_sp; /* [sp_ns n]: pe_sp[t n + i] = half of particle i's pair sum over species t */
     double sp_q[4], sp_q2[4];  /* sum Z and sum Z^2 per species (constant terms) */
+    /* md-sim-83: copy of the stepping force while species_power computes masked forces (gpu_power_setup) */
+    double *d_fsave_x, *d_fsave_y, *d_fsave_z;
 } GpuCtx;
 
 /* Allocates every device and staging buffer for n particles and uploads
@@ -74,6 +76,10 @@ int gpu_set_charges(GpuCtx *ctx, const double *charge);   /* md-sim-40, species_
 int gpu_species_setup(GpuCtx *ctx, const ParticleSystem *ps, int ns);
 /* md-sim-79: download pe_sp and reduce in index order: A[s ns + t] = sum over i of species s of pe_sp[t n + i] */
 int gpu_species_reduce(GpuCtx *ctx, double *A);
+/* md-sim-83: species_power -- allocate the force copy (once, before the loop), save / restore the stepping force */
+int gpu_power_setup(GpuCtx *ctx);
+int gpu_save_forces(GpuCtx *ctx);
+int gpu_restore_forces(GpuCtx *ctx);
 
 #ifdef __cplusplus
 }

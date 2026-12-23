@@ -39,6 +39,7 @@ int  gpu_pair_precision(void);
 
 /* Rebuilds ctx->d_fix from the device positions (used by the mixed kernels). */
 int  gpu_make_fixed(GpuCtx *ctx, double box_length);
+int  gpu_make_fixed_box(GpuCtx *ctx, double box_length, double box_lz);   /* md-sim-84 */
 
 int gpu_compute_potential(GpuCtx *ctx, double box_length,
                            double rmin2, double rmax2, double gamma,

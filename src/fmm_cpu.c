@@ -33,25 +33,31 @@ static double now(void)
 
 int fmm_init(FmmCtx *f, int n, int p, int ws, int periodic, double L, int leaf_level, int leaf_target)
 {
+    return fmm_init_box(f, n, p, ws, periodic, L, 1, leaf_level, leaf_target);
+}
+
+int fmm_init_box(FmmCtx *f, int n, int p, int ws, int periodic, double L, int K, int leaf_level, int leaf_target)
+{
     memset(f, 0, sizeof(*f));
-    if (p < 0 || p > 30 || ws < 1 || ws > 3) return -1;
+    if (p < 0 || p > 30 || ws < 1 || ws > 3 || K < 1 || (K > 1 && !periodic)) return -1;
     f->p = p; f->ws = ws; f->periodic = periodic; f->L = L; f->n = n;
+    f->K = K; f->Lz = L * K;   /* md-sim-84 */
     if (leaf_target <= 0) leaf_target = 64;
-    if (leaf_level < 0) {     /* auto: ~leaf_target particles per leaf */
+    if (leaf_level < 0) {     /* auto: ~leaf_target particles per leaf (md-sim-84: per root) */
         int lev = 0;
-        while (lev < 8 && (double)n / pow(8.0, lev + 1) >= leaf_target / sqrt(8.0)) lev++;
+        while (lev < 8 && (double)n / K / pow(8.0, lev + 1) >= leaf_target / sqrt(8.0)) lev++;
         leaf_level = lev;
     }
     f->lev = leaf_level;
     f->lev_off = malloc(sizeof(int) * (f->lev + 2));
     int tot = 0;
-    for (int l = 0; l <= f->lev; l++) { f->lev_off[l] = tot; tot += 1 << (3 * l); }
+    for (int l = 0; l <= f->lev; l++) { f->lev_off[l] = tot; tot += K * (1 << (3 * l)); }
     f->lev_off[f->lev + 1] = tot;
     f->nc_total = tot;
     size_t nc = FMM_NC(p);
     f->M = malloc(sizeof(fmm_c) * nc * tot);
     f->Lc = malloc(sizeof(fmm_c) * nc * tot);
-    int nleaf = 1 << (3 * f->lev);
+    int nleaf = K * (1 << (3 * f->lev));
     f->order = malloc(sizeof(int) * n);
     f->pleaf = malloc(sizeof(int) * n);
     f->leaf_start = malloc(sizeof(int) * (nleaf + 1));
@@ -61,8 +67,17 @@ int fmm_init(FmmCtx *f, int n, int p, int ws, int periodic, double L, int leaf_l
     f->fnear = malloc(sizeof(double) * 3 * n);
     if (!f->fnear || !f->M || !f->Lc || !f->order || !f->pleaf || !f->leaf_start || !f->u || !f->phi || !f->grad) { fmm_free(f); return -1; }
     if (periodic) {
-        f->T = malloc(sizeof(fmm_c) * FMM_NC(2 * p));
-        if (!f->T || fmm_lattice_tensor(2 * p, ws, L, 0.0, f->T, &f->xi)) { fmm_free(f); return -1; }
+        f->T = malloc(sizeof(fmm_c) * FMM_NC(2 * p) * K);
+        if (!f->T) { fmm_free(f); return -1; }
+        if (K == 1) {
+            if (fmm_lattice_tensor(2 * p, ws, L, 0.0, f->T, &f->xi)) { fmm_free(f); return -1; }
+        } else {
+            int bad = 0;
+            #pragma omp parallel for schedule(dynamic, 1) reduction(+:bad)
+            for (int d = 0; d < K; d++)
+                bad += fmm_lattice_tensor_box(2 * p, ws, L, K, d, 0.0, f->T + (size_t)d * FMM_NC(2 * p), d == 0 ? &f->xi : NULL) != 0;
+            if (bad) { fmm_free(f); return -1; }
+        }
     }
     return 0;
 }
@@ -98,7 +113,8 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
 {
     double t0 = now();
     const int n = ps->n, p = f->p, ws = f->ws, lev = f->lev, nc = FMM_NC(p);
-    const int nside = 1 << lev, nleaf = nside * nside * nside;
+    const int K = f->K > 0 ? f->K : 1;                       /* md-sim-84: K roots along z */
+    const int nside = 1 << lev, nsz = K * nside, nleaf = nside * nside * nsz;
     double L = f->L, org[3] = { 0, 0, 0 };
     if (!f->periodic) {   /* bounding cube */
         double lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
@@ -111,7 +127,8 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
         for (int a = 0; a < 3; a++) org[a] = 0.5 * (lo[a] + hi[a]) - 0.5 * L;
         f->L = L;
     }
-    const double hleaf = L / nside;
+    const double hleaf = L / nside, Lz = f->periodic ? f->Lz : L;
+    const double Lw[3] = { L, L, Lz };
     /* leaf of each particle, counting sort */
     int *cnt = calloc(nleaf + 1, sizeof(int));
     double *ub = malloc(sizeof(double) * 3 * n);
@@ -119,13 +136,13 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
         double x[3] = { ps->pos[i].x - org[0], ps->pos[i].y - org[1], ps->pos[i].z - org[2] };
         int c[3];
         for (int a = 0; a < 3; a++) {
-            if (f->periodic) { x[a] -= L * floor(x[a] / L); if (x[a] >= L) x[a] -= L; }
+            if (f->periodic) { x[a] -= Lw[a] * floor(x[a] / Lw[a]); if (x[a] >= Lw[a]) x[a] -= Lw[a]; }
             c[a] = (int)(x[a] / hleaf);
-            if (c[a] >= nside) c[a] = nside - 1;
+            if (c[a] >= (a < 2 ? nside : nsz)) c[a] = (a < 2 ? nside : nsz) - 1;
             if (c[a] < 0) c[a] = 0;
             ub[3 * i + a] = x[a];
         }
-        f->pleaf[i] = (c[0] * nside + c[1]) * nside + c[2];
+        f->pleaf[i] = (c[0] * nside + c[1]) * nsz + c[2];
         cnt[f->pleaf[i] + 1]++;
     }
     for (int c = 0; c < nleaf; c++) cnt[c + 1] += cnt[c];
@@ -145,7 +162,7 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
         fmm_c *W = malloc(sizeof(fmm_c) * FMM_NC(p + 1));
         #pragma omp for schedule(dynamic, 8)
         for (int c = 0; c < nleaf; c++) {
-            int ix = c / (nside * nside), iy = (c / nside) % nside, iz = c % nside;
+            int ix = c / (nside * nsz), iy = (c / nsz) % nside, iz = c % nsz;
             double cc[3] = { (ix + 0.5) * hleaf, (iy + 0.5) * hleaf, (iz + 0.5) * hleaf };
             fmm_c *M = f->M + (size_t)(f->lev_off[lev] + c) * nc;
             for (int k = f->leaf_start[c]; k < f->leaf_start[c + 1]; k++) {
@@ -154,15 +171,15 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
             }
         }
         for (int l = lev - 1; l >= 0; l--) {
-            int nl = 1 << l;
+            int nl = 1 << l, nlz = K * nl;
             double hc = L / (2 * nl);          /* child side */
             #pragma omp for schedule(dynamic, 8)
-            for (int c = 0; c < nl * nl * nl; c++) {
-                int ix = c / (nl * nl), iy = (c / nl) % nl, iz = c % nl;
+            for (int c = 0; c < nl * nl * nlz; c++) {
+                int ix = c / (nl * nlz), iy = (c / nlz) % nl, iz = c % nlz;
                 fmm_c *Mp = f->M + (size_t)(f->lev_off[l] + c) * nc;
                 for (int b = 0; b < 8; b++) {
-                    int bx = (b >> 2) & 1, by = (b >> 1) & 1, bz = b & 1, n2 = 2 * nl;
-                    int cc = ((2 * ix + bx) * n2 + (2 * iy + by)) * n2 + (2 * iz + bz);
+                    int bx = (b >> 2) & 1, by = (b >> 1) & 1, bz = b & 1, n2 = 2 * nl, n2z = 2 * nlz;
+                    int cc = ((2 * ix + bx) * n2 + (2 * iy + by)) * n2z + (2 * iz + bz);
                     fmm_m2m(f->M + (size_t)(f->lev_off[l + 1] + cc) * nc,
                             (bx - 0.5) * hc, (by - 0.5) * hc, (bz - 0.5) * hc, p, Mp, W);
                 }
@@ -173,20 +190,27 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
     double t1 = now();
 
     /* ---- root: periodic far field ---- */
-    if (f->periodic) fmm_m2l_table(f->M, f->T, p, f->Lc);
+    if (f->periodic) {
+        if (K == 1) fmm_m2l_table(f->M, f->T, p, f->Lc);
+        else   /* md-sim-84: root s -> root t through T_{(t - s) mod K} */
+            for (int t = 0; t < K; t++)
+                for (int sr = 0; sr < K; sr++)
+                    fmm_m2l_table(f->M + (size_t)sr * nc, f->T + (size_t)((t - sr + K) % K) * FMM_NC(2 * p), p,
+                                  f->Lc + (size_t)t * nc);
+    }
 
     /* ---- downward: L2L + M2L per level ---- */
     for (int l = 1; l <= lev; l++) {
-        int nl = 1 << l, np = nl / 2;
+        int nl = 1 << l, np = nl / 2, nlz = K * nl, npz = K * np;
         double h = L / nl;
         #pragma omp parallel
         {
             fmm_c *W = malloc(sizeof(fmm_c) * FMM_NC(2 * p));
             #pragma omp for schedule(dynamic, 8)
-            for (int c = 0; c < nl * nl * nl; c++) {
-                int t[3] = { c / (nl * nl), (c / nl) % nl, c % nl };
+            for (int c = 0; c < nl * nl * nlz; c++) {
+                int t[3] = { c / (nl * nlz), (c / nlz) % nl, c % nlz };
                 fmm_c *Lt = f->Lc + (size_t)(f->lev_off[l] + c) * nc;
-                int pc = ((t[0] / 2) * np + t[1] / 2) * np + t[2] / 2;
+                int pc = ((t[0] / 2) * np + t[1] / 2) * npz + t[2] / 2;
                 fmm_l2l(f->Lc + (size_t)(f->lev_off[l - 1] + pc) * nc,
                         ((t[0] & 1) - 0.5) * h, ((t[1] & 1) - 0.5) * h, ((t[2] & 1) - 0.5) * h, p, Lt, W);
                 for (int px = -ws; px <= ws; px++) for (int py = -ws; py <= ws; py++) for (int pz = -ws; pz <= ws; pz++)
@@ -196,12 +220,13 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
                         if (abs(o[0]) <= ws && abs(o[1]) <= ws && abs(o[2]) <= ws) continue;
                         int s[3], out = 0;
                         for (int a = 0; a < 3; a++) {
+                            const int na = a < 2 ? nl : nlz;
                             s[a] = t[a] + o[a];
-                            if (f->periodic) s[a] = wrapi(s[a], nl);
-                            else if (s[a] < 0 || s[a] >= nl) out = 1;
+                            if (f->periodic) s[a] = wrapi(s[a], na);
+                            else if (s[a] < 0 || s[a] >= na) out = 1;
                         }
                         if (out) continue;
-                        int sc = (s[0] * nl + s[1]) * nl + s[2];
+                        int sc = (s[0] * nl + s[1]) * nlz + s[2];
                         fmm_m2l(f->M + (size_t)(f->lev_off[l] + sc) * nc, -o[0] * h, -o[1] * h, -o[2] * h, p, Lt, W);
                     }
             }
@@ -211,26 +236,31 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
     double t2 = now();
 
     /* ---- L2P (+ periodic background) ---- */
-    double V = L * L * L, Q = 0, D[3] = { 0, 0, 0 }, S2 = 0, half = 0.5 * L;
+    /* md-sim-84: each particle is measured from the centre of its own root (z centre (r + 1/2) L,
+     * r = leaf z index / nside); with K = 1 that is the box centre, as before */
+    double V = L * L * Lz, Q = 0, D[3] = { 0, 0, 0 }, S2 = 0, half = 0.5 * L;
     if (f->periodic)
-        for (int k = 0; k < n; k++) {
-            double q = ps->charge[f->order[k]], x[3] = { f->u[3 * k] - half, f->u[3 * k + 1] - half, f->u[3 * k + 2] - half };
-            Q += q; S2 += q * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
-            for (int a = 0; a < 3; a++) D[a] += q * x[a];
+        for (int c = 0; c < nleaf; c++) {
+            const double hz = ((c % nsz) / nside + 0.5) * L;
+            for (int k = f->leaf_start[c]; k < f->leaf_start[c + 1]; k++) {
+                double q = ps->charge[f->order[k]], x[3] = { f->u[3 * k] - half, f->u[3 * k + 1] - half, f->u[3 * k + 2] - hz };
+                Q += q; S2 += q * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+                for (int a = 0; a < 3; a++) D[a] += q * x[a];
+            }
         }
     #pragma omp parallel
     {
         fmm_c *W = malloc(sizeof(fmm_c) * FMM_NC(p + 1));
         #pragma omp for schedule(dynamic, 8)
         for (int c = 0; c < nleaf; c++) {
-            int ix = c / (nside * nside), iy = (c / nside) % nside, iz = c % nside;
+            int ix = c / (nside * nsz), iy = (c / nsz) % nside, iz = c % nsz;
             double cc[3] = { (ix + 0.5) * hleaf, (iy + 0.5) * hleaf, (iz + 0.5) * hleaf };
             const fmm_c *Lt = f->Lc + (size_t)(f->lev_off[lev] + c) * nc;
             for (int k = f->leaf_start[c]; k < f->leaf_start[c + 1]; k++) {
                 const double *x = f->u + 3 * k;
                 fmm_l2p(Lt, x[0] - cc[0], x[1] - cc[1], x[2] - cc[2], p, &f->phi[k], &f->grad[3 * k], W);
                 if (f->periodic) {
-                    double y[3] = { x[0] - half, x[1] - half, x[2] - half }, cb = 2.0 * M_PI / (3.0 * V);
+                    double y[3] = { x[0] - half, x[1] - half, x[2] - (iz / nside + 0.5) * L }, cb = 2.0 * M_PI / (3.0 * V);
                     f->phi[k] += cb * (Q * (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]) - 2.0 * (y[0] * D[0] + y[1] * D[1] + y[2] * D[2]) + S2);
                     for (int a = 0; a < 3; a++) f->grad[3 * k + a] += 2.0 * cb * (Q * y[a] - D[a]);
                 }
@@ -245,18 +275,19 @@ void fmm_compute(FmmCtx *f, const ParticleSystem *ps, Vec3 *force, double rmin2,
     memset(f->fnear, 0, sizeof(double) * 3 * n);
     #pragma omp parallel for schedule(dynamic, 4) reduction(+:epair)
     for (int c = 0; c < nleaf; c++) {
-        int t[3] = { c / (nside * nside), (c / nside) % nside, c % nside };
+        int t[3] = { c / (nside * nsz), (c / nsz) % nside, c % nsz };
         for (int ox = -ws; ox <= ws; ox++) for (int oy = -ws; oy <= ws; oy++) for (int oz = -ws; oz <= ws; oz++) {
             int o[3] = { ox, oy, oz }, s[3], out = 0;
             double sh[3];
             for (int a = 0; a < 3; a++) {
+                const int na = a < 2 ? nside : nsz;
                 s[a] = t[a] + o[a];
-                if (f->periodic) s[a] = wrapi(s[a], nside);
-                else if (s[a] < 0 || s[a] >= nside) out = 1;
-                sh[a] = (t[a] + o[a] - s[a]) * hleaf;      /* image shift, multiple of L */
+                if (f->periodic) s[a] = wrapi(s[a], na);
+                else if (s[a] < 0 || s[a] >= na) out = 1;
+                sh[a] = (t[a] + o[a] - s[a]) * hleaf;      /* image shift, multiple of L (z: of K L) */
             }
             if (out) continue;
-            int sc = (s[0] * nside + s[1]) * nside + s[2];
+            int sc = (s[0] * nside + s[1]) * nsz + s[2];
             int self = !ox && !oy && !oz;
             for (int i = f->leaf_start[c]; i < f->leaf_start[c + 1]; i++) {
                 const double *xi = f->u + 3 * i;

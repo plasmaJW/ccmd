@@ -1,0 +1,146 @@
+box_aspect: periodic box L x L x K L (md-sim-84; GPU FMM md-sim-85; start recipe md-sim-86; perturbations md-sim-87)
+==================================================================
+
+Purpose
+  Long boxes along z for wavenumber-resolved transport: the smallest wavenumber along z is 2 pi / (K L)
+  while the cross-section stays L x L.
+
+Key
+  box_aspect=K     integer 1..4096, default 1 (cubic). L_x = L_y = box_length, L_z = K box_length.
+  Gamma mode:      box_length = (N / K)^(1/3), so the volume per particle is r0^3 = 1 as in a cube.
+  Conventional:    box_length is L_x; the volume is K box_length^3.
+  K = 1 runs are bit-identical to md-sim-83 (CPU: allpairs, images, Ewald, FMM, Yukawa, stress tested).
+
+What works with K > 1 (md-sim-84, stage 1)
+  backend=cpu : allpairs (minimum image per axis), images, Ewald, FMM (CPU reference), Yukawa (allpairs, Ewald),
+                stress=on, species_energy, species_power, moments, bmom / bfield (B along z), thermostats, vacf,
+                kmodes, checkpoints and continuations.
+  backend=gpu : force_method=ewald and (md-sim-85) fmm, fp64 and pair_precision=mixed, one GPU.
+  The run stops at the start (input error) with: gr_steps, entropy, posopt, dump_format=fortran/both,
+  init_mode=fortran_dump, gpu_count > 1, backend=gpu with allpairs/images, more than one MPI rank.
+
+How each force method handles the box
+  allpairs, images : minimum image with L along x, y and K L along z; images take ceil(rmax/L_a + 1/2) shells per axis.
+  stress=on        : the virial comes from a separate Ewald (also for FMM runs) with rc = L_x/2 and about K times the
+                     k vectors of a cube; at large K it costs much more than the force (K 128, N 89600: 1.8e5 k vectors,
+                     all pairs in real space). Use it at moderate K or with a long output_interval.
+  Ewald            : k = 2 pi (m_x / L, m_y / L, m_z / (K L)), |k| <= kmax, V = K L^3; real-space cutoff rc <= L/2,
+                     cell list with floor(K L / rc) cells along z. The number of k vectors grows about K times
+                     relative to a cube of side L, so Ewald is for checks at large K. The printed Kolafa-Perram error
+                     estimate is the cubic formula evaluated with L_x.
+  FMM (cpu)        : K cubic roots of side L stacked along z; the octree below each root is unchanged (cells
+                     2^l x 2^l x K 2^l at level l). Interaction lists and the near field wrap x, y by 2^l and z by
+                     K 2^l. The far field between roots s -> t is one M2L with a lattice tensor T_delta,
+                     delta = (t - s) mod K (fmm_lattice_tensor_box in src/fmm_lattice.c):
+                       T_delta = sum over d = (i L, j L, kk L), kk = delta (mod K), max(|i|,|j|,|kk|) > ws, of I(d),
+                     Ewald-regularized as in the cubic case with the reciprocal sums carrying e^{i k.d0},
+                     d0 = (0, 0, delta L). In a cube the degree-1 and degree-2 parts vanish by symmetry; here they do
+                     not, and they are part of T_delta. The isotropic r^2 part of the background stays analytic, with
+                     each particle measured from the centre of its own root. K tensors of order 2p are built at the
+                     start (K = 128, p = 8: about 9 s; md_sim is built without OpenMP, so one core).
+
+GPU FMM (md-sim-85)
+  The same K-root tree as the CPU reference (src/fmm_gpu_core.h, src/fmm_gpu.cu): cells (ix 2^l + iy) K 2^l + iz,
+  K x 8^l cells at level l, the sort key has 3 lev + ceil(log2 K) bits, one k_root block per root sums the K roots
+  through T_delta. Mixed precision: the 64-bit fixed-point positions are fractions of L along x, y and of K L along z;
+  the small-cross-section near field (image index, fmm_smallbox=image) uses the z scale along z. The leaf level
+  counts particles per root (fmm_leaf rule and tune). gpu_fmm_set_aspect(K) before gpu_fmm_init (main.c does it).
+  Checks: tests/emulate_fmm_gpu (make test, CPU emulation of the kernels) equals fmm_init_box to 1e-15 for K = 2, 3, 8
+  (levels 0-2, ws 1 and 2); mixed vs fp64 2-3e-7 (fixed point and image index). On a GPU:
+  make gpu-fmm-box-test (tests/compare_fmm_gpu_box.cu: GPU vs CPU reference and Ewald, K = 8, 32, 128, two
+  cross-sections including L = 8.9 r0 at leaf level 1) and make gpu-box-aspect-test (runs).
+
+Starting a long box (md-sim-85 note; md-sim-84 GPU test)
+  init_mode=random leaves the longest z modes unscreened: their plasma oscillations carry an energy ~ (kappa/k)^2 times
+  the thermal one and barely damp. In the md-sim-84 test (K = 8, N 16384, Gamma 0.2) the pressure anisotropy
+  (P_zz - P_perp)/P swung between -0.16 and +0.20 over 24 t0; all of it was those modes (kinetic part: correlation 0.992
+  with the uz mode energy; virial part: -1.000 with sum |rho_k|^2/k^2; the rest 0.006 +- 0.009, as in a cube).
+  md_sim prints a Note and md_check a WARN for box_aspect > 1 with init_mode=random without a langevin/andersen
+  thermostat.
+
+Production start (md-sim-86; from two equilibrium-start tests of md-sim-84, called test 1 and test 2 below)
+  1. equilibrate a cube of side L (N0 particles) and dump it;
+  2. python3 tools/tile_state.py <cube dump> K --box-length L -o start.in
+       v2 (default --velocities redraw-all): positions are wrapped into [0, L) first, every copy gets new Maxwellian
+       velocities, and the species mean velocity and sum m w^2 are matched over the whole K box only.
+       v1 kept the dump's velocities in copy 0 and matched each copy: with unwrapped dump positions (correlated with
+       the velocities) that left a long-wavelength outward z flow at m = 1, 2 of 4-12 times thermal (test 1, case a).
+       --zero-total-velocity (md-sim-88) also removes the mean velocity of all particles together (total momentum 0;
+       species temperatures and relative flows unchanged). Without it the dump's mean velocity stays: harmless for
+       the relaxation, but U_z then turns the phase of every kmodes amplitude (undo it with k int U_z dt). NVE and a
+       Langevin stage with thermostat_frame=species (the default) keep the total momentum, so it stays 0;
+       thermostat_frame=lab does not.
+  3. init_mode=file, init_file=start.in, box_aspect=K, species<k>_count x K, and a Langevin stage
+     (thermostat_type=langevin, thermostat_frame=species) of at least ln(K) x thermostat_tau t_p:
+       thermostat_tau = 1: K = 8 about 2 t_p, K = 32 about 3.5 t_p, K = 128 about 5 t_p; t_p = sqrt(2 pi / Gamma) t0
+       (K = 128: 27 t0 at Gamma 0.2, 38 t0 at Gamma 0.1). tile_state.py --gamma G prints it in t0.
+     The tiled positions are periodic in L, so the cube's own wavenumbers (kmodes m = K, 2K, ...) start with K times
+     the thermal potential energy, which the Langevin stage removes. Test 2 (K = 8, N 16384, Gamma 0.2, 3 t_p): the
+     m = 8 mode energy went 9.3 -> 3.7 -> 0.6 thermal in 2.8 t0 steps (about 0.4/t0), thermal within 8 t0.
+     Check each run: at the end of the Langevin stage the density power of kmodes m = K is near its thermal value.
+  4. NVE. In test 2 the mode energies of m = 1-8 averaged 0.73 +- 0.25 of thermal, the pressure anisotropy was
+     -0.0053 +- 0.0030 (kinetic part a thermal fluctuation; test 1 a, test 1 b, test 2: +0.010, +0.002, -0.005).
+  A random start with Langevin alone also works at small K (test 1, case b: K = 8, 3 t_p), but not at K = 128 with 3 t_p
+  (md-sim-85 GPU test: species temperatures 0.79-0.89 against 0.75 in the NVE part).
+
+What stays in equilibrium
+  - Long z modes barely damp in NVE: the mode energy they hold when the thermostat stops (one sample, mean 1,
+    standard deviation about 0.7 of thermal per mode) stays for the whole run. A run's long-mode background is not
+    averaged away within that run; a perturbation response needs several starts (seeds), the background falling as
+    1/sqrt(number of starts).
+  - The virial part of the pressure anisotropy follows the long-mode charge-density field energy
+    X = sum_m |rho_k|^2 / k^2 (both species, k = 2 pi m / (K L)). Over the three K = 8 tests one line holds:
+    A_W = 0.00081 - 3.02e-8 X (X from kmodes.csv as sum_m (rho_c^2 + rho_s^2)/k^2, rho = sum_s N_s n/2);
+    run means -0.0009, -0.0010, +0.0001 for mean X 6.0e4, 4.9e4, 2.9e4. Its mean is a finite-size effect of the
+    extra long modes (estimate: about -0.0005 at K = 8, N 16384; about -0.0015 at K = 128, N 89600), and a single
+    24 t0 run scatters by about +-0.0005. To judge a virial anisotropy, subtract the measured X part.
+
+Perturbation runs (md-sim-87)
+  tools/perturb_state.py adds sinusoidal modes along z to a state file, at the start of the NVE part:
+    Langevin run (box_aspect=K, init_mode=file from tile_state, dump_interval = num_steps = the Langevin steps)
+    -> python3 tools/perturb_state.py <dump> --box-length L --box-aspect K --mode flow:x:1:0.1 [--mode ...]
+                                      [--sign both] -o pert.in
+    -> NVE run: init_mode=file, init_file=pert.in (and pert_minus.in for the -eps member of a pair).
+  Modes: flow:<x|y>:<m>:<eps>  u_a = eps v_T sin(k z) for every particle, v_T = sqrt(2 T_0/m_0) (species 0);
+         temp:<m>:<eps>        T_s(z) = T_s (1 + eps sin(k z)) (peculiar velocities times sqrt(1 + eps sin)).
+  k = 2 pi m / (K L). Species mean velocities are kept; with temp modes only, sum m w^2 per species is kept too.
+  A flow mode adds (1/2) sum m u^2: Delta T / T = eps^2 / 3 per mode (eps 0.1: 0.33 %), the same for +eps and -eps.
+  --sign both writes the +-eps pair from the same state; --phase cos for a check of the cos components.
+  The tool prints the measured amplitudes before (thermal background: flow 1/sqrt(N) v_T, temperature sqrt(4/(3N)) per
+  component) and after. In kmodes.csv the flow mode is ux_s / uy_s of the species (velocity units, ~ eps v_T at the
+  start) and the temperature mode is (Tpar_s + 2 Tperp_s)/3 relative to T.
+  Modes are independent in the linear regime (shear m = 1 along x and m = 3 along y in one run is fine);
+  do not combine a temperature mode with a shear mode (the temperature changes the viscosity at first order in eps).
+  Checks: tests/test_perturb_state.py (make test); a CPU run (N 600, K 3, Gamma 0.1, Ewald) starts with kmodes
+  ux_s(m = 1) = 0.214 for eps 0.1 (eps v_T = 0.141 plus that state's background 0.065; kmodes subtracts U_s).
+
+Cost (md-sim-85 GPU test, empty RTX 5090, Gamma 0.2, stepping only)
+  N 16384 : Ewald mixed 7.38 ms (K = 1) -> 28.55 ms (K = 8, the k vectors); FMM mixed 4.35 -> 4.93 ms.
+  N 89600 : FMM mixed 18.16 ms (K = 1), 17.26 ms (K = 128). Use GPU FMM mixed for long boxes.
+  Energy rows: with FMM each energy row runs FP64 FMM potential passes: one, or with species_energy=on
+  1 + num_species + the species pairs that are not the whole system (two species: 3; three: 7), each costing more than an FP64 force (about 5 times a mixed force). K = 128,
+  N 89600: 754 ms per row on a GPU shared with another job (27 % of the run with energy every 20 steps). Set energy_interval
+  (docs/SPECIES_ENERGY.txt) so that rows cost little: md_sim prints a Note and md_check a WARN when
+  (passes x 6) / (steps between energy rows) > 0.2 for GPU FMM with pair_precision=mixed. stress=on adds the
+  separate Ewald virial above.
+
+Checks (tests/test_box_aspect.c, tests/test_box_aspect_run.sh; make test)
+  1. replica: a cubic configuration (N0 = 300) repeated K times along z is the same periodic system.
+       K = 2, 3, 8, 32 : Ewald (tol 1e-14) forces equal the cubic forces to <= 7e-14 (relative RMS), U_K = K U_1 to 2e-12.
+       K = 2 .. 128    : FMM p = 10, ws = 2 forces equal the cubic Ewald forces to 2.65e-8, the same as cubic FMM.
+       allpairs with rmax = 0.45 L: same sums to roundoff.
+  2. random configuration in the K box, FMM p = 10 against Ewald 1e-14:
+       relative RMS force error 5.6e-8 (K = 2), 4.5e-8 (K = 8), 3.7e-8 (K = 32); cubic 2.7e-8.
+     With the degree-2 part of T_delta removed the error is 2.4e-3 (K = 2) and 1.9e-2 (K = 8), mostly along z.
+  3. runs (N = 300, K = 3, 200 steps): energy health 1e-8 (Ewald, FMM); FMM and Ewald give the same species
+     temperatures; continuation through restart.in gives identical timeseries.csv and kmodes.csv.
+  4. Ewald virial in the K box: trace W = U (bare Coulomb) to 5e-12, independent of alpha to 3e-12,
+     W_zz = -dU/d eps_zz by finite difference.
+  GPU: make gpu-box-aspect-test (GPU Ewald fp64 and mixed against the CPU Ewald).
+
+Output
+  run_info.txt has a box_aspect line; the run prints "Box: L_x = L_y = ..., L_z = K L_x = ...".
+  Positions in state files are not wrapped (as before); z spans the K L range.
+
+Related
+  docs/KMODES.txt (Fourier modes along z).

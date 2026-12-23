@@ -162,7 +162,15 @@ void write_run_info(const SimParams *p, const char *input_file, int n_particles)
     }
     fprintf(f, "N                %d\n", n_particles);
     fprintf(f, "box_length       %.10g\n", p->box_length);
+    if (p->box_aspect > 1)   /* md-sim-84 */
+        fprintf(f, "box_aspect       %d   (L_z = %.10g)\n", p->box_aspect, p->box_length * p->box_aspect);
     fprintf(f, "rmin             %.10g\n", sqrt(p->rmin2));
+    if (p->rmin2_attract > 0.0) fprintf(f, "rmin_attract     %.10g\n", sqrt(p->rmin2_attract));   /* md-sim-82 */
+    if (p->species_power) {   /* md-sim-83 */
+        fprintf(f, "species_power    every %d steps, pairs", p->species_power_interval);
+        for (int k = 0; k < p->species_power_npair; k++) fprintf(f, " %d-%d", p->species_power_pair[k][0], p->species_power_pair[k][1]);
+        fprintf(f, "\n");
+    }
     if (p->force_method == FORCE_EWALD || p->force_method == FORCE_FMM) {
         fprintf(f, "rmax             not used (%s sums all periodic images)\n",   /* md-sim-45 */
                 p->force_method == FORCE_EWALD ? "ewald" : "fmm");

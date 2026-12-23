@@ -12,23 +12,30 @@
 /* ------------------------------------------------------------------ setup */
 
 /* particles per real-space neighbourhood (27 cells, or everything) */
-static double real_pairs_per_particle(int n, double L, double rc)
+static double real_pairs_per_particle(int n, double L, double Lz, double rc)
 {
-    int nc = (int)floor(L / rc);
+    int nc = (int)floor(L / rc), ncz = (int)floor(Lz / rc);
     if (nc < 3) return n;
-    double cell = L / nc;
-    return 27.0 * cell * cell * cell * n / (L * L * L);
+    double cell = L / nc, cz = Lz / ncz;
+    return 27.0 * cell * cell * cz * n / (L * L * Lz);
 }
 
-static int count_halfspace_k(int nmax, double L, double kmax)
+/* md-sim-84: |k|^2 for indices (a, b, c); the cubic expression is kept as it was */
+static inline double k2_of(int cubic, double u, double uz, int a, int b, int c)
+{
+    if (cubic) return u * u * (double)(a * a + b * b + c * c);
+    return u * u * (double)(a * a + b * b) + uz * uz * (double)(c * c);
+}
+
+static int count_halfspace_k(int nmax, int nmaxz, int cubic, double L, double Lz, double kmax)
 {
     int nk = 0;
-    double k2max = kmax * kmax, u = 2.0 * M_PI / L;
+    double k2max = kmax * kmax, u = 2.0 * M_PI / L, uz = 2.0 * M_PI / Lz;
     for (int a = 0; a <= nmax; a++)
         for (int b = -nmax; b <= nmax; b++)
-            for (int c = -nmax; c <= nmax; c++) {
+            for (int c = -nmaxz; c <= nmaxz; c++) {
                 if (a == 0 && (b < 0 || (b == 0 && c <= 0))) continue;
-                double k2 = u * u * (double)(a * a + b * b + c * c);
+                double k2 = k2_of(cubic, u, uz, a, b, c);
                 if (k2 <= k2max) nk++;
             }
     return nk;
@@ -37,10 +44,18 @@ static int count_halfspace_k(int nmax, double L, double kmax)
 int ewald_init(EwaldCtx *e, int n, double L, double tol,
                double alpha_in, double rc_in, int nmax_in, const double *charge)
 {
+    return ewald_init_box(e, n, L, md_box_lz(L), tol, alpha_in, rc_in, nmax_in, charge);
+}
+
+int ewald_init_box(EwaldCtx *e, int n, double L, double Lz, double tol,
+                   double alpha_in, double rc_in, int nmax_in, const double *charge)
+{
     memset(e, 0, sizeof(*e));
+    const int cubic = (Lz == L);   /* md-sim-84: cubic runs take exactly the old arithmetic */
     e->n = n;
     e->L = L;
-    e->V = L * L * L;
+    e->Lz = Lz;
+    e->V = cubic ? L * L * L : L * L * Lz;
     e->tol = (tol > 0.0) ? tol : 1e-6;
     double s = sqrt(-log(e->tol));          /* erfc(s) ~ exp(-s^2) ~ tol */
 
@@ -54,8 +69,8 @@ int ewald_init(EwaldCtx *e, int n, double L, double tol,
         for (int i = 0; i <= 200; i++) {
             double r = lo + (hi - lo) * i / 200.0;
             double a = s / r, km = 2.0 * s * a;
-            double nkh = (2.0 * M_PI / 3.0) * pow(km * L / (2.0 * M_PI), 3);
-            double cost = real_pairs_per_particle(n, L, r) + 2.0 * nkh;
+            double nkh = (2.0 * M_PI / 3.0) * pow(km * L / (2.0 * M_PI), 3) * (Lz / L);
+            double cost = real_pairs_per_particle(n, L, Lz, r) + 2.0 * nkh;
             if (cost < best) { best = cost; rc = r; }
         }
     }
@@ -69,9 +84,10 @@ int ewald_init(EwaldCtx *e, int n, double L, double tol,
     e->kmax = 2.0 * s * e->alpha;
     e->nmax = (nmax_in > 0) ? nmax_in : (int)ceil(e->kmax * L / (2.0 * M_PI));
     if (nmax_in > 0) e->kmax = 2.0 * M_PI * nmax_in / L;
+    e->nmaxz = cubic ? e->nmax : (int)ceil(e->kmax * Lz / (2.0 * M_PI));
 
     /* k vectors, half space */
-    e->nk = count_halfspace_k(e->nmax, L, e->kmax);
+    e->nk = count_halfspace_k(e->nmax, e->nmaxz, cubic, L, Lz, e->kmax);
     e->kx = malloc(sizeof(double) * e->nk);
     e->ky = malloc(sizeof(double) * e->nk);
     e->kz = malloc(sizeof(double) * e->nk);
@@ -79,14 +95,15 @@ int ewald_init(EwaldCtx *e, int n, double L, double tol,
     e->my = malloc(sizeof(int) * e->nk);
     e->mz = malloc(sizeof(int) * e->nk);
     e->kfac = malloc(sizeof(double) * e->nk);
-    int nm = 2 * e->nmax + 1;
-    size_t tab = (size_t)n * nm;
+    int nm = 2 * e->nmax + 1, nmz = 2 * e->nmaxz + 1;
+    size_t tab = (size_t)n * nm, tabz = (size_t)n * nmz;
     e->cx = malloc(sizeof(double) * tab); e->sx = malloc(sizeof(double) * tab);
     e->cy = malloc(sizeof(double) * tab); e->sy = malloc(sizeof(double) * tab);
-    e->cz = malloc(sizeof(double) * tab); e->sz = malloc(sizeof(double) * tab);
+    e->cz = malloc(sizeof(double) * tabz); e->sz = malloc(sizeof(double) * tabz);
     e->ncell = (int)floor(L / rc);
     if (e->ncell < 3) e->ncell = 0;
-    e->head = malloc(sizeof(int) * (e->ncell ? e->ncell * e->ncell * e->ncell : 1));
+    e->ncz = e->ncell ? (cubic ? e->ncell : (int)floor(Lz / rc)) : 0;
+    e->head = malloc(sizeof(int) * (e->ncell ? (size_t)e->ncell * e->ncell * e->ncz : 1));
     e->next = malloc(sizeof(int) * n);
     if (!e->kx || !e->ky || !e->kz || !e->mx || !e->my || !e->mz || !e->kfac || !e->cx || !e->sx
         || !e->cy || !e->sy || !e->cz || !e->sz || !e->head || !e->next) {
@@ -94,16 +111,16 @@ int ewald_init(EwaldCtx *e, int n, double L, double tol,
         ewald_free(e);
         return -1;
     }
-    double u = 2.0 * M_PI / L, k2max = e->kmax * e->kmax;
+    double u = 2.0 * M_PI / L, uz = cubic ? u : 2.0 * M_PI / Lz, k2max = e->kmax * e->kmax;
     int idx = 0;
     for (int a = 0; a <= e->nmax; a++)
         for (int b = -e->nmax; b <= e->nmax; b++)
-            for (int c = -e->nmax; c <= e->nmax; c++) {
+            for (int c = -e->nmaxz; c <= e->nmaxz; c++) {
                 if (a == 0 && (b < 0 || (b == 0 && c <= 0))) continue;
-                double k2 = u * u * (double)(a * a + b * b + c * c);
+                double k2 = k2_of(cubic, u, uz, a, b, c);
                 if (k2 > k2max) continue;
                 e->mx[idx] = a; e->my[idx] = b; e->mz[idx] = c;
-                e->kx[idx] = u * a; e->ky[idx] = u * b; e->kz[idx] = u * c;
+                e->kx[idx] = u * a; e->ky[idx] = u * b; e->kz[idx] = uz * c;
                 /* 4 pi/V * exp(-k^2/4a^2)/k^2, times 2 for the -k partner */
                 e->kfac[idx] = 2.0 * 4.0 * M_PI / e->V * exp(-k2 / (4.0 * e->alpha * e->alpha)) / k2;
                 idx++;
@@ -144,8 +161,11 @@ void ewald_report(const EwaldCtx *e, FILE *fp, double gamma)
     fprintf(fp, "Ewald: alpha=%.6g  rc=%.6g (%s)  kmax=%.6g  nmax=%d  k-vectors(half)=%d  tol=%.1e\n",
             e->alpha, e->rc, e->ncell ? "cell list" : "all pairs, minimum image",
             e->kmax, e->nmax, e->nk, e->tol);
-    fprintf(fp, "       estimated RMS force error (Kolafa-Perram): real %.2e, k-space %.2e\n",
-            gamma * e->err_real, gamma * e->err_k);
+    if (e->Lz != e->L)   /* md-sim-84 */
+        fprintf(fp, "       box %.6g x %.6g x %.6g (box_aspect %.0f): nmax_z=%d, %d real-space cells along z\n",
+                e->L, e->L, e->Lz, e->Lz / e->L, e->nmaxz, e->ncz);
+    fprintf(fp, "       estimated RMS force error (Kolafa-Perram%s): real %.2e, k-space %.2e\n",
+            e->Lz != e->L ? ", cubic formula with L_x" : "", gamma * e->err_real, gamma * e->err_k);
 }
 
 /* ---------------------------------------------------------------- compute */
@@ -165,7 +185,7 @@ void ewald_compute(EwaldCtx *e, const ParticleSystem *ps, Vec3 *force,
                    double rmin2, double gamma, double *pe)
 {
     const int n = ps->n;
-    const double L = e->L, a = e->alpha, rc2 = e->rc2, ky = e->kappa;
+    const double L = e->L, Lz = e->Lz, a = e->alpha, rc2 = e->rc2, ky = e->kappa;
     double e_real = 0.0, e_k = 0.0, e_sc = 0.0;
 
     for (int i = 0; i < n; i++) force[i].x = force[i].y = force[i].z = 0.0;
@@ -180,7 +200,7 @@ void ewald_compute(EwaldCtx *e, const ParticleSystem *ps, Vec3 *force,
         double dx = ps->pos[i].x - ps->pos[j].x;                               \
         double dy = ps->pos[i].y - ps->pos[j].y;                               \
         double dz = ps->pos[i].z - ps->pos[j].z;                               \
-        dx -= L * round(dx / L); dy -= L * round(dy / L); dz -= L * round(dz / L); \
+        dx -= L * round(dx / L); dy -= L * round(dy / L); dz -= Lz * round(dz / Lz); \
         double r2 = dx * dx + dy * dy + dz * dz;                               \
         if (r2 < rc2 && r2 > 0.0) {                                            \
             double c = gamma * ps->charge[i] * ps->charge[j];                  \
@@ -212,27 +232,27 @@ void ewald_compute(EwaldCtx *e, const ParticleSystem *ps, Vec3 *force,
 #undef NEWTON
     } else {
 #define NEWTON 0
-        const int nc = e->ncell, nc3 = nc * nc * nc;
-        const double cs = L / nc;
+        const int nc = e->ncell, ncz = e->ncz, nc3 = nc * nc * ncz;
+        const double cs = L / nc, csz = Lz / ncz;
         for (int c = 0; c < nc3; c++) e->head[c] = -1;
         int *cell = malloc(sizeof(int) * n);
         for (int i = 0; i < n; i++) {
             int ix = (int)(wrap01(ps->pos[i].x, L) / cs); if (ix >= nc) ix = nc - 1;
             int iy = (int)(wrap01(ps->pos[i].y, L) / cs); if (iy >= nc) iy = nc - 1;
-            int iz = (int)(wrap01(ps->pos[i].z, L) / cs); if (iz >= nc) iz = nc - 1;
-            int c = (ix * nc + iy) * nc + iz;
+            int iz = (int)(wrap01(ps->pos[i].z, Lz) / csz); if (iz >= ncz) iz = ncz - 1;
+            int c = (ix * nc + iy) * ncz + iz;
             cell[i] = c;
             e->next[i] = e->head[c];
             e->head[c] = i;
         }
         for (int i = 0; i < n; i++) {
             int c = cell[i];
-            int ix = c / (nc * nc), iy = (c / nc) % nc, iz = c % nc;
+            int ix = c / (nc * ncz), iy = (c / ncz) % nc, iz = c % ncz;
             for (int ddx = -1; ddx <= 1; ddx++)
                 for (int ddy = -1; ddy <= 1; ddy++)
                     for (int ddz = -1; ddz <= 1; ddz++) {
-                        int jx = (ix + ddx + nc) % nc, jy = (iy + ddy + nc) % nc, jz = (iz + ddz + nc) % nc;
-                        for (int j = e->head[(jx * nc + jy) * nc + jz]; j >= 0; j = e->next[j])
+                        int jx = (ix + ddx + nc) % nc, jy = (iy + ddy + nc) % nc, jz = (iz + ddz + ncz) % ncz;
+                        for (int j = e->head[(jx * nc + jy) * ncz + jz]; j >= 0; j = e->next[j])
                             if (j != i) PAIR_BODY(i, j)
                     }
         }
@@ -242,32 +262,34 @@ void ewald_compute(EwaldCtx *e, const ParticleSystem *ps, Vec3 *force,
 #undef PAIR_BODY
 
     /* ---- k space ------------------------------------------------------ */
-    const int nmax = e->nmax, nm = 2 * nmax + 1;
-    const double u = 2.0 * M_PI / L;
+    const int nmax = e->nmax, nm = 2 * nmax + 1, nmaxz = e->nmaxz, nmz = 2 * nmaxz + 1;   /* md-sim-84: z own size */
+    const double u = 2.0 * M_PI / L, uz = (Lz == L) ? u : 2.0 * M_PI / Lz;
     for (int i = 0; i < n; i++) {
         const double p[3] = {ps->pos[i].x, ps->pos[i].y, ps->pos[i].z};
-        double *C[3] = {e->cx + (size_t)i * nm, e->cy + (size_t)i * nm, e->cz + (size_t)i * nm};
-        double *S[3] = {e->sx + (size_t)i * nm, e->sy + (size_t)i * nm, e->sz + (size_t)i * nm};
+        double *C[3] = {e->cx + (size_t)i * nm, e->cy + (size_t)i * nm, e->cz + (size_t)i * nmz};
+        double *S[3] = {e->sx + (size_t)i * nm, e->sy + (size_t)i * nm, e->sz + (size_t)i * nmz};
         for (int d = 0; d < 3; d++) {
-            double c1 = cos(u * p[d]), s1 = sin(u * p[d]);
-            C[d][nmax] = 1.0; S[d][nmax] = 0.0;
-            for (int m = 1; m <= nmax; m++) {   /* e^{i m t} = e^{i(m-1)t} e^{i t} */
-                double cp = C[d][nmax + m - 1], sp = S[d][nmax + m - 1];
-                C[d][nmax + m] = cp * c1 - sp * s1;
-                S[d][nmax + m] = sp * c1 + cp * s1;
-                C[d][nmax - m] = C[d][nmax + m];
-                S[d][nmax - m] = -S[d][nmax + m];
+            const int mm = d < 2 ? nmax : nmaxz;
+            const double ud = d < 2 ? u : uz;
+            double c1 = cos(ud * p[d]), s1 = sin(ud * p[d]);
+            C[d][mm] = 1.0; S[d][mm] = 0.0;
+            for (int m = 1; m <= mm; m++) {   /* e^{i m t} = e^{i(m-1)t} e^{i t} */
+                double cp = C[d][mm + m - 1], sp = S[d][mm + m - 1];
+                C[d][mm + m] = cp * c1 - sp * s1;
+                S[d][mm + m] = sp * c1 + cp * s1;
+                C[d][mm - m] = C[d][mm + m];
+                S[d][mm - m] = -S[d][mm + m];
             }
         }
     }
     for (int k = 0; k < e->nk; k++) {
-        const int ia = nmax + e->mx[k], ib = nmax + e->my[k], ic = nmax + e->mz[k];
+        const int ia = nmax + e->mx[k], ib = nmax + e->my[k], ic = nmaxz + e->mz[k];
         double Sre = 0.0, Sim = 0.0;
         for (int i = 0; i < n; i++) {
-            size_t o = (size_t)i * nm;
+            size_t o = (size_t)i * nm, oz = (size_t)i * nmz;
             double xr = e->cx[o + ia], xi = e->sx[o + ia];
             double yr = e->cy[o + ib], yi = e->sy[o + ib];
-            double zr = e->cz[o + ic], zi = e->sz[o + ic];
+            double zr = e->cz[oz + ic], zi = e->sz[oz + ic];
             double xyr = xr * yr - xi * yi, xyi = xr * yi + xi * yr;
             double cr = xyr * zr - xyi * zi, ci = xyr * zi + xyi * zr;
             Sre += ps->charge[i] * cr;
@@ -284,10 +306,10 @@ void ewald_compute(EwaldCtx *e, const ParticleSystem *ps, Vec3 *force,
             g_vir[4] -= ek * c2 * kx * kz;         g_vir[5] -= ek * c2 * ky * kz;
         }
         for (int i = 0; i < n; i++) {
-            size_t o = (size_t)i * nm;
+            size_t o = (size_t)i * nm, oz = (size_t)i * nmz;
             double xr = e->cx[o + ia], xi = e->sx[o + ia];
             double yr = e->cy[o + ib], yi = e->sy[o + ib];
-            double zr = e->cz[o + ic], zi = e->sz[o + ic];
+            double zr = e->cz[oz + ic], zi = e->sz[oz + ic];
             double xyr = xr * yr - xi * yi, xyi = xr * yi + xi * yr;
             double cr = xyr * zr - xyi * zi, ci = xyr * zi + xyi * zr;
             /* Im[e^{ik.r_i} S*] = ci*Sre - cr*Sim */

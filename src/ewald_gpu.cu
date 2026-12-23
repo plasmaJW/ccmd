@@ -16,6 +16,7 @@ typedef struct {
     int on;
     int nk;
     double L, alpha, rc2, V;
+    double Lz;                    /* md-sim-84: L_z (EwaldCtx.Lz) */
     double kappa;                 /* md-sim-71: Yukawa (EwaldCtx.kappa); 0 = Coulomb */
     double q2sum, qsum;           /* sum Z^2, sum Z (for the constant energy terms) */
     double *d_kx, *d_ky, *d_kz, *d_kfac;   /* [nk] */
@@ -53,7 +54,7 @@ __global__ void ewald_real_kernel(const double * __restrict__ pos_x,
                                   double * __restrict__ frc_x,
                                   double * __restrict__ frc_y,
                                   double * __restrict__ frc_z,
-                                  int n, double L, double rc2, double rmin2,
+                                  int n, double L, double Lz, double rc2, double rmin2,
                                   double alpha, double gamma, double kappa)
 {
     extern __shared__ double sh[];
@@ -72,7 +73,7 @@ __global__ void ewald_real_kernel(const double * __restrict__ pos_x,
             if (j == i) continue;
             double dx = md_min_image(xi - s_x[k], L);
             double dy = md_min_image(yi - s_y[k], L);
-            double dz = md_min_image(zi - s_z[k], L);
+            double dz = md_min_image(zi - s_z[k], Lz);
             double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 == 0.0) continue;
             double f = YUK ? md_yukawa_ewald_real_factor(r2, rmin2, alpha, kappa, gamma * qi * s_q[k])
@@ -92,7 +93,7 @@ __global__ void ewald_real_kernel_mixed(const unsigned long long * __restrict__ 
                                         double * __restrict__ frc_x,
                                         double * __restrict__ frc_y,
                                         double * __restrict__ frc_z,
-                                        int n, float scale, float rc2, float rmin2, float inv_rmin2,
+                                        int n, float scale, float scalez, float rc2, float rmin2, float inv_rmin2,
                                         float alpha, float gamma, float kappa)
 {
     extern __shared__ unsigned long long shf[];
@@ -116,7 +117,7 @@ __global__ void ewald_real_kernel_mixed(const unsigned long long * __restrict__ 
             if (tile * (int)blockDim.x + k == i) continue;
             float dx = md_fixdiff_f(xi, s_x[k], scale);
             float dy = md_fixdiff_f(yi, s_y[k], scale);
-            float dz = md_fixdiff_f(zi, s_z[k], scale);
+            float dz = md_fixdiff_f(zi, s_z[k], scalez);
             float r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 == 0.0f) continue;
             float f = YUK ? md_yukawa_ewald_real_factor_f(r2, rmin2, inv_rmin2, alpha, kappa, qi * s_q[k])
@@ -136,7 +137,7 @@ __global__ void ewald_real_pot_kernel(const double * __restrict__ pos_x,
                                       const double * __restrict__ pos_z,
                                       const double * __restrict__ charge,
                                       double * __restrict__ pe,
-                                      int n, double L, double rc2, double rmin2,
+                                      int n, double L, double Lz, double rc2, double rmin2,
                                       double alpha, double gamma, double kappa)
 {
     extern __shared__ double sh[];
@@ -155,7 +156,7 @@ __global__ void ewald_real_pot_kernel(const double * __restrict__ pos_x,
             if (j == i) continue;
             double dx = md_min_image(xi - s_x[k], L);
             double dy = md_min_image(yi - s_y[k], L);
-            double dz = md_min_image(zi - s_z[k], L);
+            double dz = md_min_image(zi - s_z[k], Lz);
             double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 == 0.0) continue;
             u += YUK ? md_yukawa_ewald_real_potential(r2, rmin2, alpha, kappa, gamma * qi * s_q[k])
@@ -174,7 +175,7 @@ __global__ void ewald_real_pot_species_kernel(const double * __restrict__ pos_x,
                                               const double * __restrict__ charge,
                                               const int * __restrict__ sp,
                                               double * __restrict__ pe_sp,
-                                              int n, double L, double rc2, double rmin2,
+                                              int n, double L, double Lz, double rc2, double rmin2,
                                               double alpha, double gamma, double kappa)
 {
     extern __shared__ double sh[];
@@ -197,7 +198,7 @@ __global__ void ewald_real_pot_species_kernel(const double * __restrict__ pos_x,
             if (j == i) continue;
             double dx = md_min_image(xi - s_x[k], L);
             double dy = md_min_image(yi - s_y[k], L);
-            double dz = md_min_image(zi - s_z[k], L);
+            double dz = md_min_image(zi - s_z[k], Lz);
             double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 == 0.0) continue;
             double v = YUK ? md_yukawa_ewald_real_potential(r2, rmin2, alpha, kappa, gamma * qi * s_q[k])
@@ -265,7 +266,7 @@ __global__ void ewald_real_vir_kernel(const double * __restrict__ pos_x,
                                       const double * __restrict__ pos_z,
                                       const double * __restrict__ charge,
                                       double * __restrict__ vir,
-                                      int n, double L, double rc2, double rmin2,
+                                      int n, double L, double Lz, double rc2, double rmin2,
                                       double alpha, double gamma)
 {
     extern __shared__ double sh[];
@@ -284,7 +285,7 @@ __global__ void ewald_real_vir_kernel(const double * __restrict__ pos_x,
             if (j == i) continue;
             double dx = md_min_image(xi - s_x[k], L);
             double dy = md_min_image(yi - s_y[k], L);
-            double dz = md_min_image(zi - s_z[k], L);
+            double dz = md_min_image(zi - s_z[k], Lz);
             double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= rc2 || r2 == 0.0) continue;
             double f = md_ewald_real_factor(r2, rmin2, alpha, gamma * qi * s_q[k]);
@@ -394,7 +395,7 @@ extern "C" void gpu_ewald_set_charge_sums(const double *charge, int n)
 extern "C" int gpu_ewald_init(const EwaldCtx *e, const double *charge, int n)
 {
     gpu_ewald_free();
-    g.nk = e->nk; g.L = e->L; g.alpha = e->alpha; g.rc2 = e->rc2; g.V = e->V;
+    g.nk = e->nk; g.L = e->L; g.Lz = e->Lz; g.alpha = e->alpha; g.rc2 = e->rc2; g.V = e->V;
     g.kappa = e->kappa;   /* md-sim-71: kfac already holds the Yukawa factors (ewald_set_kappa) */
     g.q2sum = 0.0; g.qsum = 0.0;
     for (int i = 0; i < n; i++) { g.q2sum += charge[i] * charge[i]; g.qsum += charge[i]; }
@@ -445,28 +446,29 @@ static int launch_sk(GpuCtx *ctx)
 
 extern "C" int gpu_ewald_forces(GpuCtx *ctx, double rmin2, double gamma)
 {
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     int block = ctx->block_size, grid = (ctx->n + block - 1) / block;
     if (gpu_pair_precision() == 1) {
-        if (gpu_make_fixed(ctx, g.L) != 0) return -1;
+        if (gpu_make_fixed_box(ctx, g.L, g.Lz) != 0) return -1;
         if (g.kappa > 0.0)
             ewald_real_kernel_mixed<1><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
                 ctx->d_fix, ctx->d_charge, ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n,
-                (float)(g.L * MD_TWO_POW_M64), (float)g.rc2, (float)rmin2, (float)(1.0 / rmin2),
+                (float)(g.L * MD_TWO_POW_M64), (float)(g.Lz * MD_TWO_POW_M64), (float)g.rc2, (float)rmin2, (float)(1.0 / rmin2),
                 (float)g.alpha, (float)gamma, (float)g.kappa);
         else
             ewald_real_kernel_mixed<0><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
                 ctx->d_fix, ctx->d_charge, ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n,
-                (float)(g.L * MD_TWO_POW_M64), (float)g.rc2, (float)rmin2, (float)(1.0 / rmin2),
+                (float)(g.L * MD_TWO_POW_M64), (float)(g.Lz * MD_TWO_POW_M64), (float)g.rc2, (float)rmin2, (float)(1.0 / rmin2),
                 (float)g.alpha, (float)gamma, 0.0f);
     } else {
         if (g.kappa > 0.0)
             ewald_real_kernel<1><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
                 ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge,
-                ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n, g.L, g.rc2, rmin2, g.alpha, gamma, g.kappa);
+                ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma, g.kappa);
         else
             ewald_real_kernel<0><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
                 ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge,
-                ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n, g.L, g.rc2, rmin2, g.alpha, gamma, 0.0);
+                ctx->d_frc_x, ctx->d_frc_y, ctx->d_frc_z, ctx->n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma, 0.0);
     }
     CK(cudaGetLastError());
     if (launch_sk(ctx) != 0) return -1;
@@ -481,15 +483,16 @@ extern "C" int gpu_ewald_forces(GpuCtx *ctx, double rmin2, double gamma)
 
 extern "C" int gpu_ewald_potential(GpuCtx *ctx, double rmin2, double gamma, double *pe_out)
 {
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     int block = ctx->block_size, grid = (ctx->n + block - 1) / block;
     if (g.kappa > 0.0)
         ewald_real_pot_kernel<1><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
             ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge, ctx->d_pe,
-            ctx->n, g.L, g.rc2, rmin2, g.alpha, gamma, g.kappa);
+            ctx->n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma, g.kappa);
     else
         ewald_real_pot_kernel<0><<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
             ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge, ctx->d_pe,
-            ctx->n, g.L, g.rc2, rmin2, g.alpha, gamma, 0.0);
+            ctx->n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma, 0.0);
     CK(cudaGetLastError());
     if (launch_sk(ctx) != 0) return -1;
     size_t b = (size_t)g.nk * sizeof(double);
@@ -520,6 +523,7 @@ extern "C" int gpu_ewald_potential_species(GpuCtx *ctx, double rmin2, double gam
 {
     const int ns = ctx->sp_ns, n = ctx->n;
     if (ns < 2 || ns > 4 || !ctx->d_sp) return 1;
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     if (g.nsp != ns) {
         if (g.d_sre_sp) { cudaFree(g.d_sre_sp); cudaFree(g.d_sim_sp); }
         free(g.h_sre_sp); free(g.h_sim_sp);
@@ -532,7 +536,7 @@ extern "C" int gpu_ewald_potential_species(GpuCtx *ctx, double rmin2, double gam
     int block = ctx->block_size, grid = (n + block - 1) / block;
     size_t shmem = 4 * (size_t)block * sizeof(double) + (size_t)block * sizeof(int);
 #define RPS(Y, S) ewald_real_pot_species_kernel<Y, S><<<grid, block, shmem>>>(ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, \
-        ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, n, g.L, g.rc2, rmin2, g.alpha, gamma, g.kappa)
+        ctx->d_charge, ctx->d_sp, ctx->d_pe_sp, n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma, g.kappa)
     if (g.kappa > 0.0) { if (ns == 2) RPS(1, 2); else if (ns == 3) RPS(1, 3); else RPS(1, 4); }
     else               { if (ns == 2) RPS(0, 2); else if (ns == 3) RPS(0, 3); else RPS(0, 4); }
 #undef RPS
@@ -580,6 +584,7 @@ extern "C" int gpu_ewald_virial(GpuCtx *ctx, double rmin2, double gamma, double 
 {
     if (!g.on) { fprintf(stderr, "gpu_ewald_virial: Ewald tables not initialised\n"); return -1; }
     if (g.kappa > 0.0) { fprintf(stderr, "gpu_ewald_virial: not implemented for the Yukawa pair\n"); return -1; }
+    if (md_rmin2_attract_sync() != 0) return -1;   /* md-sim-82 */
     int n = ctx->n, block = ctx->block_size, grid = (n + block - 1) / block;
     if (g.nvir != n) {
         if (g.d_vir) cudaFree(g.d_vir);
@@ -592,7 +597,7 @@ extern "C" int gpu_ewald_virial(GpuCtx *ctx, double rmin2, double gamma, double 
     }
     ewald_real_vir_kernel<<<grid, block, 4 * (size_t)block * sizeof(double)>>>(
         ctx->d_pos_x, ctx->d_pos_y, ctx->d_pos_z, ctx->d_charge, g.d_vir,
-        n, g.L, g.rc2, rmin2, g.alpha, gamma);
+        n, g.L, g.Lz, g.rc2, rmin2, g.alpha, gamma);
     CK(cudaGetLastError());
     if (launch_sk(ctx) != 0) return -1;
     size_t b = (size_t)g.nk * sizeof(double);

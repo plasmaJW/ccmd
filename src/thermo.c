@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "thermo.h"
 #include "moments.h"
+#include "force_core.h"   /* md-sim-84: md_box_volume */
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -98,7 +99,7 @@ int thermo_init(const SimParams *p, const ParticleSystem *ps, const char *data_d
     /* plasma period of species 0 (code units), as posopt: omega_p^2 = 4 pi n gamma Z0^2 / m0 */
     double z0 = p->species[0].charge, m0 = p->species[0].mass;
     for (int i = 0; i < n; i++) if (ps->species_id[i] == 0) { z0 = ps->charge[i]; m0 = ps->mass[i]; break; }
-    const double nd = n / (p->box_length * p->box_length * p->box_length);
+    const double nd = n / md_box_volume(p->box_length);   /* md-sim-84 */
     g_tp = 2.0 * M_PI / sqrt(4.0 * M_PI * nd * p->gamma * z0 * z0 / m0);
     g_tau = p->thermostat_tau * g_tp;
     const double sc = p->temperature_report_scale > 0.0 ? p->temperature_report_scale : 1.0;

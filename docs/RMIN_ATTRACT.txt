@@ -1,0 +1,59 @@
+md-sim 의 끌리는 쌍 soft core (rmin2_attract)                                 md-sim-82, 2026-12-16
+================================================================================
+시험: tests/test_rmin_attract.c, tests/test_rmin_attract_run.sh (make test); GPU 는 make gpu-rmin-attract-test.
+코드: include/force_core.h (md_pair_rmin2), include/force_mixed.h (md_pair_rmin2_f).
+
+1. 왜
+   반대 부호 전하가 섞인 계 (이온 + 전자를 입자로 넣은 run) 에서 r_min 은 물리 변수다.
+     - soft core 안의 우물 깊이 = 2 e^2 / r_min (아래 3). r_min 이 작으면 우물이 깊어 묶인 쌍이 생기고, dt 가
+       r_min^{3/2} 에 비례해 작아져야 한다 (아래 4).
+     - r_min 을 e^2/T 근처까지 키워 훑으면, 하나의 rmin2 로는 이온-이온 (밀어내는 쌍) 의 큰 각 충돌까지 잘린다
+       (b_90 ~ e^2/T). 끌리는 쌍만 따로 훑기 위해 key 를 하나 더 둔다.
+
+2. 입력
+   rmin2_attract=0        (기본: 끄기. 모든 쌍이 rmin2)
+   rmin2_attract=X > 0    q_i q_j < 0 인 쌍은 rmin2 대신 X (= r_min_attract^2, rmin2 와 같은 길이 단위) 를 쓴다.
+                          같은 부호의 쌍은 rmin2 그대로.
+   - 모든 힘 경로에 적용된다: allpairs (최소 영상), images, Ewald 실공간, FMM P2P, Yukawa, Yukawa-Ewald,
+     FP64 와 FP32 (pair_precision=mixed), CPU 와 GPU, gpu_count > 1. 퍼텐셜 (에너지 줄, species_energy) 과
+     stress 도 같은 쌍 함수를 쓰므로 함께 바뀐다.
+   - 모든 전하가 같은 부호이면 효과가 없다 (시작에 경고 한 줄). 결과는 key 가 없을 때와 byte 단위로 같다.
+   - rmin2_attract = rmin2 이면 key 가 없을 때와 byte 단위로 같다.
+   - 시작에 "Soft core: rmin = ... for repulsive pairs, rmin_attract = ..." 한 줄, run_info.txt 에 rmin_attract.
+   - 음수는 입력 오류.
+
+3. 꼴 (rmin2 와 같은 규칙, r_min 만 쌍의 부호로 고름)
+   r >= r_min : U = gamma q_i q_j / r
+   r <  r_min : |F| = gamma |q_i q_j| / r_min^2 로 고정, U = gamma q_i q_j (2 / r_min - r / r_min^2) (직선)
+   끌리는 쌍의 우물 깊이 U(0) = -2 gamma q^2 / r_min (보고 단위로 2 e^2 / r_min, e^2 = coupling_gamma).
+   Yukawa 도 같다 (docs/YUKAWA.txt: r < r_min 에서 힘의 크기 F(r_min) 고정, U 직선).
+
+4. dt (CPU 시험, N 256 = 이온 128 + 질량 0.01, 전하 -1 의 입자 128, coupling_gamma 0.1, 2 t0)
+   |E(2 t0)/E(0) - 1|:
+     r_min 0.01: dt 1e-3 2.7e-1, 2e-4 1.5e-2, 5e-5 1.4e-4, 1e-5 5.0e-6
+     r_min 0.1 : dt 1e-3 5.0e-5, 2e-4 4.4e-6
+   오차는 dt^2 에 비례하고, 기준 시간을 core 를 지나는 시간으로 잡으면 두 r_min 이 같은 규칙에 맞는다:
+     tau_core = sqrt(r_min^3 mu / (4 gamma_code |q_i q_j|)),  mu = 환산 질량 (코드 단위),
+     gamma_code = coupling_gamma / 2 (gamma 모드).
+     dt <= tau_core / 16 이면 2 t0 동안 |dE/E| ~ 1e-5.
+   tools/check_inputs/md_check.py 는 끌리는 종 쌍마다 tau_core 를 계산하고 dt > tau_core/8 이면 경고한다.
+   r_min 이 e^2/T 보다 크면 가벼운 종의 열운동이 dt 를 정할 수 있다 (이 경고는 그것을 보지 않는다).
+
+5. FP32 (pair_precision=mixed) 의 한 가지
+   Ewald 실공간 힘의 r < r_min 부분은 erfc(alpha r)/r^3 과 soft-core 보정 1/r^3 이 거의 지워지는 꼴이다.
+   r_min_attract 가 커서 core 안 쌍이 많으면 FP32 에서 상대 오차가 1e-4 까지 커진다 (CPU 시험에서 확인).
+   그래서 rmin2_attract 를 쓰는 쌍에만, 같은 값을 erfc - 1 = -erf 로 바꿔 쓴 식을 쓴다 (지워짐 없음,
+   FP64 와 2e-6 안). 다른 쌍은 md-sim-81 의 계산 그대로다 (기존 run 의 재현성).
+   Yukawa-Ewald 의 FP32 core 안 식은 바꾸지 않았다 (지금 쓰는 run 이 없음).
+
+6. 구현 (GPU)
+   rmin2_attract 는 host 전역 md_rmin2_attract_host 와, CUDA 번역 단위·장치마다 하나인 __constant__ 사본에 있다.
+   커널을 띄우는 함수 (force_kernel.cu, ewald_gpu.cu, fmm_gpu.cu 의 진입 함수와 multi-GPU 의 장치별 반복)
+   는 먼저 md_rmin2_attract_sync() 를 부른다: 그 장치에 아직 올리지 않았으면 올린다 (cudaGetDevice 한 번과
+   비교 한 번; 값이 0 이면 아무것도 하지 않는다). 쌍 함수의 서명은 바뀌지 않았다.
+   빌드 확인: CUDA 12.0 (sm_89 의 make gpu 전부, sm_90 의 md_sim_gpu) 경고 없음. sm_120 은 CUDA 12.8 이상에서.
+
+7. 쓰임
+   전자를 입자로 넣은 MD (이온 온도 이완의 Yukawa 근사 검증).
+   주의: r0 = n^{-1/3} 의 n 은 모든 입자의 밀도다. 이온 N_i + 전자 N_i 이면 이온 Wigner-Seitz 반지름은
+   a_i = 0.782 r0, Gamma_WS(ion) = 1.279 coupling_gamma.

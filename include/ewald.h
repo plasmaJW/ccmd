@@ -33,6 +33,9 @@
 typedef struct {
     /* parameters */
     double L, V;
+    double Lz;                   /* md-sim-84: L_z = K L (box_aspect); L_x = L_y = L */
+    int    nmaxz;                /* md-sim-84: max |m_z| (= nmax when cubic) */
+    int    ncz;                  /* md-sim-84: cells along z (= ncell when cubic) */
     double alpha, rc, rc2, kmax;
     int    nmax;                 /* max |m| per axis */
     double tol;
@@ -64,6 +67,10 @@ void ewald_set_kappa(EwaldCtx *e, double kappa);
  * Returns 0 on success. */
 int  ewald_init(EwaldCtx *e, int n, double L, double tol,
                 double alpha_in, double rc_in, int nmax_in, const double *charge);
+/* md-sim-84: the same for a box L x L x Lz (Lz >= L); ewald_init uses Lz = md_box_lz(L).
+ * k = 2 pi (m_x / L, m_y / L, m_z / Lz), |k| <= kmax; rc <= L/2. */
+int  ewald_init_box(EwaldCtx *e, int n, double L, double Lz, double tol,
+                    double alpha_in, double rc_in, int nmax_in, const double *charge);
 void ewald_free(EwaldCtx *e);
 
 /* Forces (overwritten) and, if pe != NULL, the total potential energy.

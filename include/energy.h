@@ -43,9 +43,11 @@ double compute_potential_energy_cpu(ParticleSystem *ps, double box_length,
  * the whole energy error lands on the kinetic term alone, amplified by the
  * leverage E/K (about 8 for a non-neutral run at Gamma=1).
  *
- * Read it instead as a diagnostic: r should sit at 1 to roundoff. When it
- * drifts away from 1, the integration is losing energy and the right response
- * is to fix that (smaller dt, consistent cutoff), not to paper over it.
+ * Read it instead as a diagnostic: r should sit at 1 to roundoff. It is the
+ * factor that would restore E0, not E/E0, so the sign is the opposite of what
+ * one may expect: E - E0 = K (1 - r^2). r < 1 means energy was GAINED, r > 1
+ * that it was lost. The right response to a drift is to fix its cause (smaller
+ * dt, consistent cutoff), not to paper over it. (comment corrected md-sim-88)
  *
  * Returns -1.0 if U has exceeded E0, which would make r imaginary; that is
  * itself a sign something is badly wrong.

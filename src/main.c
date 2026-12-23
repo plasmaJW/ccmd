@@ -25,7 +25,9 @@
 #include "ewald.h"
 #include "fmm.h"
 #include "force_core.h"
+#include "kmodes.h"   /* md-sim-84 */
 #include "diag.h"
+#include "species_power.h"
 #include "thermo.h"   /* md-sim-76 */
 #include "bfield.h"
 #include <string.h>
@@ -321,6 +323,13 @@ static void plasma_oscillation_note(const SimParams *p)
 {
     if (p->init_mode != INIT_RANDOM_MAXWELLIAN || p->posopt || p->yukawa_kappa > 0.0) return;
     if (p->thermostat_steps > 0 && (p->thermostat_type == 1 || p->thermostat_type == 2)) return;
+    if (p->box_aspect > 1) {   /* md-sim-85: seen in the md-sim-84 GPU test also with different Z/m (masses 1, 4) */
+        printf("Note: box_aspect=%d with init_mode=random: the unscreened longest z modes start large plasma oscillations "
+               "(pressure anisotropy, kmodes noise; md-sim-84 test: A up to 0.2 over 24 t0). For equilibrium properties "
+               "start from a tiled cube dump (tools/tile_state.py) or use thermostat_type=langevin first "
+               "(docs/BOX_ASPECT.txt).\n", p->box_aspect);
+        return;
+    }
     double zm = 0.0, ld2inv = 0.0, ntot = 0.0;
     int first = 1;
     for (int s = 0; s < p->num_species; s++) {
@@ -333,14 +342,14 @@ static void plasma_oscillation_note(const SimParams *p)
         ntot += sp->count;
     }
     if (first || p->box_length <= 0.0) return;
-    const double V = p->box_length * p->box_length * p->box_length;
+    const double V = md_box_volume(p->box_length);   /* md-sim-84 */
     for (int s = 0; s < p->num_species; s++) {
         const SpeciesParams *sp = &p->species[s];
         if (sp->count <= 0 || sp->charge == 0.0) continue;
         ld2inv += 4.0 * M_PI * p->gamma * (sp->count / V) * sp->charge * sp->charge / sp->temperature;
     }
     if (ld2inv <= 0.0) return;
-    const double kl = 2.0 * M_PI / p->box_length / sqrt(ld2inv);
+    const double kl = 2.0 * M_PI / md_box_lz(p->box_length) / sqrt(ld2inv);   /* md-sim-84: longest along z */
     if (kl >= 0.3) return;
     const char *how = p->thermostat_steps <= 0 ? "a run without a thermostat"
                     : p->thermostat_type == 3 ? "the nhc thermostat (one factor per species)"
@@ -552,14 +561,15 @@ static int run_cpu(SimParams *p, ParticleSystem *ps, FILE *out)
         forces = compute_forces_ewald;
         potential = compute_potential_energy_ewald;
     } else if (p->force_method == FORCE_FMM) {
-        if (fmm_init(&fmmc, n, p->fmm_p, p->fmm_ws, 1, p->box_length, p->fmm_level, p->fmm_leaf) != 0) {
+        if (fmm_init_box(&fmmc, n, p->fmm_p, p->fmm_ws, 1, p->box_length, p->box_aspect, p->fmm_level, p->fmm_leaf) != 0) {
             fprintf(stderr, "Error: FMM setup failed (fmm_p=%d fmm_ws=%d)\n", p->fmm_p, p->fmm_ws);
             free(force);
             free(force_new);
             return -1;
         }
         printf("FMM (CPU reference): p=%d ws=%d leaf level %d (%d leaves, %.1f particles/leaf), periodic, Ewald convention\n",
-               fmmc.p, fmmc.ws, fmmc.lev, 1 << (3 * fmmc.lev), (double)n / (1 << (3 * fmmc.lev)));
+               fmmc.p, fmmc.ws, fmmc.lev, fmmc.K * (1 << (3 * fmmc.lev)), (double)n / (fmmc.K * (1 << (3 * fmmc.lev))));
+        if (fmmc.K > 1) printf("FMM: %d cubic roots along z (box_aspect), far field through %d lattice tensors\n", fmmc.K, fmmc.K);
         p->fmm_level = fmmc.lev;    /* recorded in restart.in */
         fmm_set_active(&fmmc);
         forces = compute_forces_fmm;
@@ -633,6 +643,16 @@ static int run_cpu(SimParams *p, ParticleSystem *ps, FILE *out)
                 diag_stress_write(p, ps, p->start_step + step, W);
             }
         }
+        if (spw_due(p, step, skip0)) {   /* md-sim-83: masked forces at the current state */
+            double *keep = ps->charge;
+            for (int k = 0; k < spw_nmask(); k++) {
+                ps->charge = (double *)spw_mask_charge(k);
+                forces(ps, spw_mask_force(k), p->box_length, p->rmin2, p->rmax2, p->gamma);
+            }
+            ps->charge = keep;
+            spw_write(p, ps, p->start_step + step);
+        }
+        if (km_due(p, step, skip0)) km_write(p, ps, p->start_step + step);   /* md-sim-84 */
         if (diag_gr_due(p, step) && !skip0) diag_gr_write(p, ps, p->start_step + step);
         if (diag_vacf_due(p, step) && !skip0) diag_vacf_sample(p, ps);   /* md-sim-42 */
         if (hm_due(p, step) && !skip0) {
@@ -766,9 +786,10 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
     }
     if (p->force_method == FORCE_FMM) {
         gpu_fmm_set_mixed(p->pair_precision == 1);
+        gpu_fmm_set_aspect(p->box_aspect);   /* md-sim-85: K cubic roots along z (docs/BOX_ASPECT.txt) */
         int lev = p->fmm_level, sb = p->fmm_smallbox;
         if (lev < 0) {
-            int lev0 = fmmg_auto_level(ps->n, p->fmm_leaf);
+            int lev0 = fmmg_auto_level(ps->n / (p->box_aspect > 0 ? p->box_aspect : 1), p->fmm_leaf);   /* per root */
             if (p->fmm_level_select == 0 && md_mpi_size() > 1) {
                 /* md-sim-64: timings differ between nodes, so rank 0 alone times the levels (on its own
                  * gpu_count GPUs, without MPI) and every rank takes its choice */
@@ -816,7 +837,9 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
             return -1;
         }
         printf("GPU FMM: p=%d ws=%d leaf level %d (%d leaves, %.1f particles/leaf), periodic, Ewald convention\n",
-               p->fmm_p, p->fmm_ws, lev, 1 << (3 * lev), (double)ps->n / (1 << (3 * lev)));
+               p->fmm_p, p->fmm_ws, lev, p->box_aspect * (1 << (3 * lev)), (double)ps->n / (p->box_aspect * (1 << (3 * lev))));
+        if (p->box_aspect > 1)
+            printf("GPU FMM: %d cubic roots along z (box_aspect), far field through %d lattice tensors\n", p->box_aspect, p->box_aspect);
         if (p->pair_precision == 1 && (1 << lev) < 2 * (p->fmm_ws + 1))
             printf("Note: %d leaves per side < 2 (fmm_ws + 1) = %d: the near block wraps around the box; "
                    "mixed near field %s (fmm_smallbox=%s)\n", 1 << lev, 2 * (p->fmm_ws + 1),
@@ -887,6 +910,26 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
             printf("species_energy: %d FP64 potential evaluations per energy row (charge masks; md-sim-79: one pass only "
                    "with force_method allpairs/ewald on one GPU and 2-4 species)\n", masked_calls_per_row(p, ps));
     }
+    /* md-sim-86 (docs/BOX_ASPECT.txt, Cost): with GPU FMM mixed every energy row runs FP64 FMM potential passes,
+     * each about 6 mixed force steps (md-sim-85 GPU test, K = 128, N 89600: 754 ms per row on an RTX 5090 shared with another job). */
+    if (p->force_method == FORCE_FMM && p->pair_precision == 1) {
+        const int calls = sp_onepass ? 1 : masked_calls_per_row(p, ps);
+        const int ei = p->energy_interval > 0 ? p->energy_interval : p->output_interval;
+        const double frac = ei > 0 ? 6.0 * calls / ei : 0.0;
+        if (frac > 0.2)
+            printf("Note: each energy row runs %d FP64 FMM potential pass%s (about 6 mixed force steps each); every %d "
+                   "steps that adds about %.0f %% to the stepping time. Raise energy_interval (a multiple of "
+                   "output_interval) for long runs (docs/BOX_ASPECT.txt, Cost).\n",
+                   calls, calls == 1 ? "" : "es", ei, 100.0 * frac);
+    }
+    if (p->species_power) {   /* md-sim-83: one GPU, one rank */
+        if (gpu_multi_count() > 1 || md_mpi_size() > 1) {
+            fprintf(stderr, "Error: species_power=on needs gpu_count=1 and one MPI rank\n");
+            gpu_ctx_free(&ctx);
+            return -1;
+        }
+        if (gpu_power_setup(&ctx) != 0) { gpu_ctx_free(&ctx); return -1; }
+    }
     double t_loop0 = wall_seconds(), t_pot = 0.0;   /* md-sim-79: output cost (docs/SPECIES_ENERGY.txt) */
     int n_erows = 0;
 
@@ -900,7 +943,9 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
         int want_gr   = diag_gr_due(p, step) && !skip0;
         int want_vacf = diag_vacf_due(p, step) && !skip0;   /* md-sim-42 */
         int want_ent  = en_due(p, step) && !skip0;          /* md-sim-80 */
-        if (want_out || want_dump || want_mom || want_gr || want_vacf || want_ent) {
+        int want_spw  = spw_due(p, step, skip0);           /* md-sim-83 */
+        int want_km   = km_due(p, step, skip0);            /* md-sim-84 */
+        if (want_out || want_dump || want_mom || want_gr || want_vacf || want_ent || want_spw || want_km) {
             if (gpu_download_state(&ctx, ps) != 0) {
                 gpu_ctx_free(&ctx);
                 return -1;
@@ -945,6 +990,17 @@ static int run_gpu(SimParams *p, ParticleSystem *ps, FILE *out)
                 diag_stress_write(p, ps, p->start_step + step, W);
             }
         }
+        if (want_spw) {   /* md-sim-83: masked forces at the current state; the stepping force is saved and put back */
+            if (gpu_save_forces(&ctx) != 0) { gpu_ctx_free(&ctx); return -1; }
+            for (int k = 0; k < spw_nmask(); k++) {
+                if (gpu_set_charges(&ctx, spw_mask_charge(k)) != 0 ||
+                    gpu_compute_forces(&ctx, p->box_length, p->rmin2, p->rmax2, p->gamma) != 0 ||
+                    gpu_download_forces(&ctx, spw_mask_force(k)) != 0) { gpu_ctx_free(&ctx); return -1; }
+            }
+            if (gpu_set_charges(&ctx, ps->charge) != 0 || gpu_restore_forces(&ctx) != 0) { gpu_ctx_free(&ctx); return -1; }
+            spw_write(p, ps, p->start_step + step);
+        }
+        if (want_km) km_write(p, ps, p->start_step + step);   /* md-sim-84 */
         if (want_gr) diag_gr_write(p, ps, p->start_step + step);
         if (want_vacf) diag_vacf_sample(p, ps);
         if (want_mom) {
@@ -1123,6 +1179,11 @@ static int md_main(int argc, char *argv[])
     if (read_params(input_file, &params) != 0) {
         return 1;
     }
+    md_box_aspect_host = (double)params.box_aspect;   /* md-sim-84: before any box arithmetic */
+    if (params.box_aspect > 1 && md_mpi_size() > 1) {
+        fprintf(stderr, "Error: box_aspect > 1 runs in one process in this version (got %d MPI ranks; docs/BOX_ASPECT.txt)\n", md_mpi_size());
+        return 1;
+    }
 
 #ifndef MD_HAVE_CUDA
     if (params.backend == BACKEND_GPU) {
@@ -1174,8 +1235,12 @@ static int md_main(int argc, char *argv[])
         return 1;
     }
     resolve_gamma_box(&params, ps.n);
+    if (params.box_aspect > 1)   /* md-sim-84 */
+        printf("Box: L_x = L_y = %.10g, L_z = %d L_x = %.10g (box_aspect), volume %.10g\n", params.box_length,
+               params.box_aspect, md_box_lz(params.box_length), md_box_volume(params.box_length));
     if (params.yukawa_kappa > 0.0) {   /* md-sim-71: kappa r0 -> code units, r0 = L / N^{1/3} */
-        const double r0 = params.box_length / cbrt((double)ps.n);
+        const double r0 = params.box_aspect > 1 ? cbrt(md_box_volume(params.box_length) / (double)ps.n)   /* md-sim-84 */
+                                                : params.box_length / cbrt((double)ps.n);
         params.kappa = params.yukawa_kappa / r0;
         md_force_set_yukawa(params.kappa);
         printf("Yukawa pair: kappa r0 = %.6g (r0 = %.6g, kappa = %.6g, screening length %.6g, kappa L/2 = %.3g)\n",
@@ -1183,6 +1248,24 @@ static int md_main(int argc, char *argv[])
         if (params.force_method == FORCE_ALLPAIRS && exp(-0.5 * params.kappa * params.box_length) > 1e-6)
             printf("Warning: force_method=allpairs (minimum image) drops the pairs beyond L/2: exp(-kappa L/2) = %.2e; "
                    "force_method=ewald includes them\n", exp(-0.5 * params.kappa * params.box_length));
+    }
+    if (params.rmin2_attract > 0.0) {   /* md-sim-82: separate soft core for attractive pairs (force_core.h) */
+        int pos = 0, neg = 0;
+        for (int i = 0; i < ps.n; i++) { if (ps.charge[i] > 0.0) pos = 1; else if (ps.charge[i] < 0.0) neg = 1; }
+        md_rmin2_attract_host = params.rmin2_attract;
+        printf("Soft core: rmin = %.6g for repulsive pairs, rmin_attract = %.6g for pairs with q_i q_j < 0 (code length units)\n",
+               sqrt(params.rmin2), sqrt(params.rmin2_attract));
+        if (!(pos && neg))
+            printf("Warning: rmin2_attract is set but all charges have the same sign: it has no effect\n");
+    }
+    if (params.init_mode != INIT_RANDOM_MAXWELLIAN) {   /* md-sim-83: per-particle masses come from the state file */
+        for (int sp = 0; sp < params.num_species && sp < MAX_SPECIES; sp++) {
+            int cnt = 0, diff = 0; double m = 0.0;
+            for (int i = 0; i < ps.n; i++) if (ps.species_id[i] == sp) { if (cnt == 0) m = ps.mass[i]; if (ps.mass[i] != params.species[sp].mass) diff++; cnt++; }
+            if (cnt > 0 && diff > 0)
+                printf("Note: species %d: %d of %d particles in the state file have a mass other than species%d_mass=%g (e.g. %g); "
+                       "the file's masses are used\n", sp, diff, cnt, sp, params.species[sp].mass, m);
+        }
     }
     if (params.rmax_box > 0.0) {
         params.rmax2 = (params.rmax_box * params.box_length) * (params.rmax_box * params.box_length);
@@ -1299,6 +1382,16 @@ static int md_main(int argc, char *argv[])
         particle_system_free(&ps);
         return 1;
     }
+    if (spw_open(&params, &ps, data_dir, g_append) < 0) {   /* md-sim-83 */
+        fclose(out);
+        particle_system_free(&ps);
+        return 1;
+    }
+    if (km_open(&params, &ps, data_dir, g_append) < 0) {   /* md-sim-84 */
+        fclose(out);
+        particle_system_free(&ps);
+        return 1;
+    }
     if (thermo_init(&params, &ps, data_dir, g_append) < 0) {   /* md-sim-76 */
         fclose(out);
         particle_system_free(&ps);
@@ -1340,6 +1433,8 @@ static int md_main(int argc, char *argv[])
     hm_close();
     en_close();
     diag_close();
+    spw_close();   /* md-sim-83 */
+    km_close();    /* md-sim-84 */
     thermo_close();
     bmom_close();
     particle_system_free(&ps);

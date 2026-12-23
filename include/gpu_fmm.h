@@ -65,6 +65,10 @@ int  gpu_fmm_tune_level(GpuCtx *ctx, int p, int ws, double L, int lev0, double r
  * 1 fp64); smallbox_req = 0 / 1 times only that mode. Image index is the reference:
  * FP64 is taken only if more than 3% faster than the fmm_leaf level with the image index. */
 void gpu_fmm_set_smallbox_fp64(int on);
+/* md-sim-85 (docs/BOX_ASPECT.txt): periodic box L x L x K L with K cubic roots along z, for the following
+ * gpu_fmm_init / gpu_fmm_tune_level calls (one GPU). K = 1 (default) is the cubic code. */
+void gpu_fmm_set_aspect(int K);
+int  gpu_fmm_aspect(void);
 
 #ifdef __cplusplus
 }

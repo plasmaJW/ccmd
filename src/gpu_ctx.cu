@@ -60,6 +60,7 @@ extern "C" int gpu_ctx_init(GpuCtx *ctx, const ParticleSystem *ps, int block_siz
     ctx->block_size = (block_size > 0) ? block_size : 256;
     ctx->sp_ns = 0;                                     /* md-sim-79: gpu_species_setup */
     ctx->d_sp = NULL; ctx->h_sp = NULL; ctx->d_pe_sp = NULL; ctx->h_pe_sp = NULL;
+    ctx->d_fsave_x = NULL; ctx->d_fsave_y = NULL; ctx->d_fsave_z = NULL;   /* md-sim-83 */
 
     /* which GPU this process got (several runs share a node on batch systems) */
     int dev = 0;
@@ -115,6 +116,10 @@ extern "C" void gpu_ctx_free(GpuCtx *ctx)
     free(ctx->h_buf_x); free(ctx->h_buf_y); free(ctx->h_buf_z);
     if (ctx->d_sp) cudaFree(ctx->d_sp);                 /* md-sim-79 */
     if (ctx->d_pe_sp) cudaFree(ctx->d_pe_sp);
+    if (ctx->d_fsave_x) cudaFree(ctx->d_fsave_x);   /* md-sim-83 */
+    if (ctx->d_fsave_y) cudaFree(ctx->d_fsave_y);
+    if (ctx->d_fsave_z) cudaFree(ctx->d_fsave_z);
+    ctx->d_fsave_x = NULL; ctx->d_fsave_y = NULL; ctx->d_fsave_z = NULL;
     free(ctx->h_sp); free(ctx->h_pe_sp);
     ctx->d_sp = NULL; ctx->h_sp = NULL; ctx->d_pe_sp = NULL; ctx->h_pe_sp = NULL; ctx->sp_ns = 0;
 
@@ -159,6 +164,32 @@ extern "C" int gpu_species_reduce(GpuCtx *ctx, double *A)
         const int s = ctx->h_sp[i];
         for (int t = 0; t < ns; t++) A[s * ns + t] += ctx->h_pe_sp[(size_t)t * n + i];
     }
+    return 0;
+}
+
+/* md-sim-83: species_power */
+extern "C" int gpu_power_setup(GpuCtx *ctx)
+{
+    size_t bytes = (size_t)ctx->n * sizeof(double);
+    if (!ctx->d_fsave_x) CUDA_CHECK(cudaMalloc(&ctx->d_fsave_x, bytes));
+    if (!ctx->d_fsave_y) CUDA_CHECK(cudaMalloc(&ctx->d_fsave_y, bytes));
+    if (!ctx->d_fsave_z) CUDA_CHECK(cudaMalloc(&ctx->d_fsave_z, bytes));
+    return 0;
+}
+extern "C" int gpu_save_forces(GpuCtx *ctx)
+{
+    size_t bytes = (size_t)ctx->n * sizeof(double);
+    CUDA_CHECK(cudaMemcpy(ctx->d_fsave_x, ctx->d_frc_x, bytes, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(ctx->d_fsave_y, ctx->d_frc_y, bytes, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(ctx->d_fsave_z, ctx->d_frc_z, bytes, cudaMemcpyDeviceToDevice));
+    return 0;
+}
+extern "C" int gpu_restore_forces(GpuCtx *ctx)
+{
+    size_t bytes = (size_t)ctx->n * sizeof(double);
+    CUDA_CHECK(cudaMemcpy(ctx->d_frc_x, ctx->d_fsave_x, bytes, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(ctx->d_frc_y, ctx->d_fsave_y, bytes, cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(ctx->d_frc_z, ctx->d_fsave_z, bytes, cudaMemcpyDeviceToDevice));
     return 0;
 }
 

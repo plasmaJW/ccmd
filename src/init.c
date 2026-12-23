@@ -5,6 +5,7 @@
 #include "dump.h"
 #include "constants.h"
 #include "params.h"  /* MAX_SPECIES */
+#include "force_core.h"   /* md-sim-84: md_box_lz */
 
 #define TWO_PI 6.283185307179586
 
@@ -65,7 +66,7 @@ int init_particles_random_maxwellian(ParticleSystem *ps, const SpeciesParams *sp
              * minimum-image PBC convention used in force_cpu.c */
             ps->pos[idx].x = (rand_uniform() - 0.5) * box_length;
             ps->pos[idx].y = (rand_uniform() - 0.5) * box_length;
-            ps->pos[idx].z = (rand_uniform() - 0.5) * box_length;
+            ps->pos[idx].z = (rand_uniform() - 0.5) * md_box_lz(box_length);   /* md-sim-84: L_z = K L */
 
             ps->vel[idx].x = sigma * rand_gaussian();
             ps->vel[idx].y = sigma * rand_gaussian();

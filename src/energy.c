@@ -44,14 +44,14 @@ double compute_potential_energy_cpu(ParticleSystem *ps, double box_length,
             for (int j = i + 1; j < ps->n; j++) {
                 double dx = md_min_image(ps->pos[i].x - ps->pos[j].x, box_length);
                 double dy = md_min_image(ps->pos[i].y - ps->pos[j].y, box_length);
-                double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, box_length);
+                double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, md_box_lz(box_length));   /* md-sim-84 */
                 double r2 = dx * dx + dy * dy + dz * dz;
                 if (r2 > rmax2) continue;
                 double c = gamma * ps->charge[i] * ps->charge[j];
                 pe += md_yukawa_potential(r2, rmin2, kappa, c, c * es);
             }
         }
-        return pe + gamma * q * q * md_yukawa_background(kappa, box_length * box_length * box_length);
+        return pe + gamma * q * q * md_yukawa_background(kappa, md_box_volume(box_length));
     }
 
     for (int i = 0; i < ps->n; i++) {
@@ -62,7 +62,7 @@ double compute_potential_energy_cpu(ParticleSystem *ps, double box_length,
 
             dx = md_min_image(dx, box_length);
             dy = md_min_image(dy, box_length);
-            dz = md_min_image(dz, box_length);
+            dz = md_min_image(dz, md_box_lz(box_length));   /* md-sim-84 */
 
             double r2 = dx * dx + dy * dy + dz * dz;
 

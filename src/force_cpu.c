@@ -23,12 +23,13 @@ static void forces_yukawa_cpu(ParticleSystem *ps, Vec3 *force, double box_length
                               double gamma)
 {
     const int n = ps->n;
+    const double lz = md_box_lz(box_length);   /* md-sim-84 */
     for (int i = 0; i < n; i++) force[i].x = force[i].y = force[i].z = 0.0;
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++) {
             double dx = md_min_image(ps->pos[i].x - ps->pos[j].x, box_length);
             double dy = md_min_image(ps->pos[i].y - ps->pos[j].y, box_length);
-            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, box_length);
+            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, lz);
             double r2 = dx * dx + dy * dy + dz * dz;
             if (r2 > rmax2) continue;
             double f = md_yukawa_factor(r2, rmin2, g_kappa, gamma * ps->charge[i] * ps->charge[j]);
@@ -41,6 +42,7 @@ void compute_forces_cpu(ParticleSystem *ps, Vec3 *force,
                          double box_length, double rmin2, double rmax2, double gamma)
 {
     int n = ps->n;
+    const double lz = md_box_lz(box_length);   /* md-sim-84 */
     if (g_kappa > 0.0) { forces_yukawa_cpu(ps, force, box_length, rmin2, rmax2, gamma); return; }
 
     for (int i = 0; i < n; i++) {
@@ -59,7 +61,7 @@ void compute_forces_cpu(ParticleSystem *ps, Vec3 *force,
             /* minimum image convention for periodic boundary conditions */
             rij.x = md_min_image(rij.x, box_length);
             rij.y = md_min_image(rij.y, box_length);
-            rij.z = md_min_image(rij.z, box_length);
+            rij.z = md_min_image(rij.z, lz);   /* md-sim-84: L_z = K L */
 
             double r2 = rij.x * rij.x + rij.y * rij.y + rij.z * rij.z;
 
@@ -86,14 +88,16 @@ void compute_forces_images_cpu(ParticleSystem *ps, Vec3 *force,
                                double box_length, double rmin2, double rmax2, double gamma)
 {
     int n = ps->n, nimg = md_image_shells(rmax2, box_length);
+    const double lz = md_box_lz(box_length);   /* md-sim-84 */
+    const int nimgz = md_image_shells(rmax2, lz);
     for (int i = 0; i < n; i++) force[i].x = force[i].y = force[i].z = 0.0;
     for (int i = 0; i < n; i++) {
         for (int j = i + 1; j < n; j++) {
             double dx = md_min_image(ps->pos[i].x - ps->pos[j].x, box_length);
             double dy = md_min_image(ps->pos[i].y - ps->pos[j].y, box_length);
-            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, box_length);
+            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, lz);
             double fx = 0.0, fy = 0.0, fz = 0.0;
-            md_images_force(dx, dy, dz, box_length, nimg, rmin2, rmax2,
+            md_images_force_box(dx, dy, dz, box_length, lz, nimg, nimgz, rmin2, rmax2,
                             gamma * ps->charge[i] * ps->charge[j], &fx, &fy, &fz);
             force[i].x += fx; force[i].y += fy; force[i].z += fz;
             force[j].x -= fx; force[j].y -= fy; force[j].z -= fz;
@@ -105,14 +109,16 @@ double compute_potential_energy_images_cpu(ParticleSystem *ps, double box_length
                                            double rmin2, double rmax2, double gamma)
 {
     int n = ps->n, nimg = md_image_shells(rmax2, box_length);
+    const double lz = md_box_lz(box_length);   /* md-sim-84 */
+    const int nimgz = md_image_shells(rmax2, lz);
     double inv_rmax = 1.0 / sqrt(rmax2), pe = 0.0;
     for (int i = 0; i < n; i++) {
         for (int j = i + 1; j < n; j++) {
             double dx = md_min_image(ps->pos[i].x - ps->pos[j].x, box_length);
             double dy = md_min_image(ps->pos[i].y - ps->pos[j].y, box_length);
-            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, box_length);
+            double dz = md_min_image(ps->pos[i].z - ps->pos[j].z, lz);
             double c = gamma * ps->charge[i] * ps->charge[j];
-            pe += md_images_potential(dx, dy, dz, box_length, nimg, rmin2, rmax2, c, c * inv_rmax);
+            pe += md_images_potential_box(dx, dy, dz, box_length, lz, nimg, nimgz, rmin2, rmax2, c, c * inv_rmax);
         }
     }
     return pe;
